@@ -47,11 +47,39 @@ def _find_all_columns(columns: list[dict], keywords: list[str]) -> list[str]:
     return [col["COLUMN_NAME"] for col in columns if any(k in col["COLUMN_NAME"].upper() for k in keywords)]
 
 
+DEFAULT_NUMBER_MAX = 9999
+MAX_INTEGER_DIGITS = 5
+MAX_FRACTION_DIGITS = 2
+
+
+def _random_number(column: dict):
+    """DATA_PRECISION/DATA_SCALE'e gore, kolona sigacak (ORA-01438 vermeyecek) bir NUMBER degeri uretir."""
+    precision = column.get("DATA_PRECISION")
+    if precision is None:
+        return random.randint(0, DEFAULT_NUMBER_MAX)
+
+    scale = column.get("DATA_SCALE") or 0
+    if scale < 0:
+        scale = 0
+
+    integer_digits = max(precision - scale, 0)
+    max_int_part = min(10 ** integer_digits - 1, 10 ** MAX_INTEGER_DIGITS - 1)
+    int_part = random.randint(0, max_int_part)
+
+    if scale <= 0:
+        return int_part
+
+    frac_digits = min(scale, MAX_FRACTION_DIGITS)
+    max_frac_part = 10 ** frac_digits - 1
+    frac_part = random.randint(0, max_frac_part)
+    return round(int_part + frac_part / (10 ** frac_digits), scale)
+
+
 def _fill_generic_value(column: dict, faker: Faker):
     dtype = (column.get("DATA_TYPE") or "").upper()
     length = column.get("DATA_LENGTH") or 10
     if dtype == "NUMBER":
-        return faker.random_int(min=0, max=9999)
+        return _random_number(column)
     if dtype == "DATE":
         return faker.date_between(start_date="-3y", end_date="today")
     if dtype in ("VARCHAR2", "CHAR", "NVARCHAR2", "NCHAR", "VARCHAR"):

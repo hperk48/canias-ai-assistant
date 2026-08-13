@@ -98,12 +98,16 @@ DEFAULT_RULES = {
 }
 
 
+def _describe_column(c: dict) -> str:
+    dtype = c["DATA_TYPE"]
+    if dtype == "NUMBER" and c.get("DATA_PRECISION") is not None:
+        scale = c.get("DATA_SCALE") or 0
+        dtype = f"NUMBER({c['DATA_PRECISION']},{scale})"
+    return f"- {c['COLUMN_NAME']} ({dtype}, uzunluk={c['DATA_LENGTH']}, nullable={c['NULLABLE']})"
+
+
 def _build_prompt(table_name: str, columns: list[dict]) -> str:
-    column_desc = "\n".join(
-        f"- {c['COLUMN_NAME']} ({c['DATA_TYPE']}, uzunluk={c['DATA_LENGTH']}, "
-        f"nullable={c['NULLABLE']})"
-        for c in columns
-    )
+    column_desc = "\n".join(_describe_column(c) for c in columns)
     context = BUSINESS_CONTEXT.get(
         table_name,
         "Bu tablo Canias ERP malzeme master data ekosistemindeki bir yardimci "
@@ -124,15 +128,14 @@ def _call_gemini(prompt: str) -> dict | None:
     if not settings.gemini_api_key:
         return None
     try:
-        import google.generativeai as genai
+        from google import genai
+        from google.genai import types
 
-        genai.configure(api_key=settings.gemini_api_key)
-        model = genai.GenerativeModel(settings.gemini_model)
-        response = model.generate_content(
-            prompt,
-            generation_config=genai.types.GenerationConfig(
-                response_mime_type="application/json",
-            ),
+        client = genai.Client(api_key=settings.gemini_api_key)
+        response = client.models.generate_content(
+            model=settings.gemini_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(response_mime_type="application/json"),
         )
         return json.loads(response.text)
     except Exception as exc:  # Gemini kullanilamiyorsa fallback kurallara gec

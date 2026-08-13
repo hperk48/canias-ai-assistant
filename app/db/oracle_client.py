@@ -40,7 +40,7 @@ def get_columns(table_name: str) -> list[dict]:
     """Verilen tablonun kolon adi/tipi/uzunluk/nullable bilgisini USER_TAB_COLUMNS uzerinden okur (read-only, metadata sorgusu)."""
     rows = fetch_all(
         """
-        SELECT column_name, data_type, data_length, nullable
+        SELECT column_name, data_type, data_length, data_precision, data_scale, nullable
         FROM user_tab_columns
         WHERE table_name = :table_name
         ORDER BY column_id

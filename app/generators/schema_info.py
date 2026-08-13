@@ -19,5 +19,5 @@ TABLES = [
 
 
 def fetch_schema(tables: list[str] = TABLES) -> dict[str, list[dict]]:
-    """Her tablo icin [{column_name, data_type, data_length, nullable}, ...] doner."""
+    """Her tablo icin [{column_name, data_type, data_length, data_precision, data_scale, nullable}, ...] doner."""
     return {table: get_columns(table) for table in tables}

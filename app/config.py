@@ -13,7 +13,7 @@ class Settings(BaseSettings):
     read_only: bool = True
 
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.6-flash"
 
     @property
     def oracle_dsn(self) -> str:
