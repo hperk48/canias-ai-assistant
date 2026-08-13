@@ -12,6 +12,9 @@ class Settings(BaseSettings):
 
     read_only: bool = True
 
+    gemini_api_key: str = ""
+    gemini_model: str = "gemini-2.5-flash"
+
     @property
     def oracle_dsn(self) -> str:
         return f"{self.oracle_host}:{self.oracle_port}/{self.oracle_service_name}"

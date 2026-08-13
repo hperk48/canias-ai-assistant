@@ -141,3 +141,42 @@ veya
 "Bu malzemenin neden problemli olduğunu açıkla."
 diyebilir.
 Bence Canias + AI için ilk PoC açısından Master Data AI Assistant, kapsam/risk/fayda dengesi oldukça iyi bir proje olur.
+
+## Aşama 0: Mock Veri Üretimi (yerel Oracle XE üzerinde)
+
+Gerçek Canias ERP verisine dokunmadan, yerel Oracle XE test ortamında çalışmak için
+IASMATBASIC, IASMATFMS, IASMATMOP, IASMATSTOCK, IASMATUNITS, IASMATVENDORS, IASMATX
+tablolarına yapay (mock) test verisi üreten bir modül var: `app/generate_mock_data.py`.
+
+Akış:
+1. `app/generators/schema_info.py` — tabloların gerçek kolon yapısını Oracle'dan
+   (`USER_TAB_COLUMNS`) çalışma zamanında okur; kolon adları kodda hardcode edilmez.
+2. `app/generators/gemini_rules.py` — her tablo için Gemini'den küçük bir JSON
+   **kural/örüntü seti** ister (gerçekçi değer aralıkları, kasıtlı veri kalitesi
+   sorunu tanımları). 10.000 satırın tamamı Gemini'ye yazdırılmaz — bu hem yavaş
+   hem pahalı olurdu.
+3. `app/generators/mock_data.py` — Faker + Gemini'nin verdiği kurallarla her tablo
+   için ~10.000 satır üretir; IASMATBASIC'te mükerrer/benzer kayıtlar, IASMATX'te
+   eksik İngilizce çeviri ve TR/EN tutarsızlığı, IASMATMOP'ta birim tutarsızlığı gibi
+   kasıtlı hataları %5-10 oranında rastgele dağıtır. MATERIAL alanları her zaman
+   IASMATBASIC'te üretilen malzeme havuzuna referans verir (FK tutarlılığı).
+4. `app/db/oracle_client.py` (`bulk_insert`) — üretilen veriyi toplu şekilde Oracle'a
+   yazar. Script yalnızca `.env` içinde `READ_ONLY=false` iken çalışır.
+
+### Mimari prensip: farklı AI'ları farklı roller için kullanmak
+
+Bu projede bilinçli olarak iki farklı AI kullanılıyor, birbirinin işini yapmıyor:
+
+- **Gemini = üretici (generator).** Mock/test verisi için gerçekçi örüntüler,
+  değer aralıkları ve kasıtlı veri kalitesi senaryoları tasarlar. Ucuz, hızlı,
+  yüksek hacimli/yaratıcı üretim işi için uygun.
+- **Claude Code = kalite denetleyici / geliştirici asistanı.** Kod yazma,
+  mimari kararlar, mock veri üretim script'inin kendisinin geliştirilmesi ve
+  ileride Aşama 1'deki (bkz. yukarıdaki bölümler) malzeme kartı kalite analizinin
+  yapılması bu tarafta kalıyor.
+
+Bu ayrım kasıtlı: üretici AI ile denetleyici/analiz eden AI aynı model olursa,
+üretilen veri ile onu değerlendiren mantık aynı "kör noktalara" sahip olabilir.
+Farklı modeller kullanmak, PoC'nin ikinci aşamasında (AI Master Data Kalite
+Asistanı) üretilen mock veri üzerindeki analizin, veriyi üreten mantıktan
+bağımsız ve daha güvenilir olmasını sağlar.
