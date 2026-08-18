@@ -4,6 +4,7 @@ from app.db.oracle_client import (
     fetch_all,
     get_columns,
     get_connection,
+    resolve_table,
 )
 
 __all__ = [
@@ -12,4 +13,5 @@ __all__ = [
     "fetch_all",
     "get_columns",
     "get_connection",
+    "resolve_table",
 ]

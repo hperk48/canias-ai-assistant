@@ -12,8 +12,20 @@ class Settings(BaseSettings):
 
     read_only: bool = True
 
-    gemini_api_key: str = ""
-    gemini_model: str = "gemini-3.6-flash"
+    # Bu proje hicbir bulut AI saglayicisi (Gemini vb.) kullanmaz - hem mock veri
+    # kural uretimi (app/generators/mock_rules.py) hem de canli/gercek veri
+    # analizleri (app/generators/live_ai.py) yerel/self-hosted Ollama uzerinden
+    # calisir. Veri hicbir zaman internete/ucuncu taraf sunucuya cikmaz, sadece
+    # bu makinedeki (veya sirket agindaki) Ollama surecine gider.
+    ollama_host: str = "http://localhost:11434"
+    ollama_model: str = "llama3.1"
+
+    # Canli/kullanici tetikli AI ozellikleri (AI ile Acikla, Dogal dilde ara, AI
+    # Rapor Ozeti, Genel Sorgu Asistani) varsayilan olarak KAPALI - bunlar gercek
+    # malzeme aciklamalarini/skorlarini veya arama sorgunuzu yerel Ollama modeline
+    # gonderir. Yerel oldugu icin veri makineden cikmaz, ama yine de gercek sirket
+    # verisiyle calisirken bilerek/onayla True yapilmalidir.
+    allow_live_ai: bool = False
 
     @property
     def oracle_dsn(self) -> str:

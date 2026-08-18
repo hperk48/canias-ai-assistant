@@ -1,4 +1,4 @@
-"""Gemini kurallarina ve Faker'a dayali mock IASMAT* veri ureticisi.
+"""Yerel Ollama modelinin urettigi kurallara ve Faker'a dayali mock IASMAT* veri ureticisi.
 
 Tasarim prensibi: gercek tablo yapisi calisma zamaninda USER_TAB_COLUMNS'tan
 okunur (bkz. schema_info.py), bu yuzden kolon adlari burada hardcode edilmez.
@@ -14,7 +14,7 @@ import random
 
 from faker import Faker
 
-from app.generators.gemini_rules import DEFAULT_RULES
+from app.generators.mock_rules import DEFAULT_RULES
 
 CLIENT = "01"
 COMPANY = "001"
@@ -128,6 +128,31 @@ def _clip(text: str, columns: list[dict], col_name: str | None) -> str:
     return text[:length] if length else text
 
 
+def _pair_value(pair, key: str) -> str | None:
+    """rules icindeki (yerel model veya DEFAULT_RULES kaynakli) bir cift/obje icinden guvenli deger okur.
+    mock_rules.normalize_rules zaten anahtarlari sabitledigi icin bu normalde her zaman basarili
+    olur; yine de beklenmedik bir sekil gelirse KeyError yerine None doner (satir atlanir)."""
+    if not isinstance(pair, dict):
+        return None
+    value = pair.get(key)
+    if value is None:
+        return None
+    value = str(value).strip()
+    return value or None
+
+
+def _pair_value_or_default(pair, key: str, default_pairs: list[dict]) -> str | None:
+    """_pair_value basarisiz olursa (deger yok/beklenmedik sekil), DEFAULT_RULES icinden
+    rastgele bir cift secip oradan deger dondurur - boylece satir sessizce atlanmak/generic
+    Faker kelimesine dusmek yerine hep gercekci bir deger alir."""
+    value = _pair_value(pair, key)
+    if value:
+        return value
+    if not default_pairs:
+        return None
+    return _pair_value(random.choice(default_pairs), key)
+
+
 def generate_iasmatbasic(materials: list[str], columns: list[dict], rules: dict, faker: Faker) -> list[dict]:
     defaults = DEFAULT_RULES["IASMATBASIC"]
     material_groups = rules.get("material_groups") or defaults["material_groups"]
@@ -139,6 +164,8 @@ def generate_iasmatbasic(materials: list[str], columns: list[dict], rules: dict,
     descriptions = []
     for _ in materials:
         template = random.choice(templates)
+        if not isinstance(template, str):
+            template = random.choice(defaults["description_templates"])
         if "{" in template:
             size = f"M{random.choice([4, 5, 6, 8, 10, 12, 16, 20])}X{random.choice([10, 16, 20, 25, 30, 40, 50])}"
             thickness = random.choice([1, 1.5, 2, 3, 4])
@@ -159,7 +186,9 @@ def generate_iasmatbasic(materials: list[str], columns: list[dict], rules: dict,
             overrides[desc_col] = _clip(desc, columns, desc_col)
         if group_col:
             group = random.choice(material_groups)
-            overrides[group_col] = _clip(group["code"], columns, group_col)
+            code = _pair_value_or_default(group, "code", defaults["material_groups"])
+            if code:
+                overrides[group_col] = _clip(code, columns, group_col)
         rows.append(build_row(columns, faker, material=material, overrides=overrides))
     return rows
 
@@ -180,25 +209,26 @@ def generate_iasmatx(materials: list[str], columns: list[dict], rules: dict, fak
     covered_count = min(len(materials), max(1, round(ROWS_PER_TABLE / avg_rows_per_covered)))
     covered = random.sample(materials, covered_count)
 
-    rows = []
+    def _add_row(material: str, lang: str, text: str | None) -> None:
+        if not text:
+            return
+        rows.append(build_row(columns, faker, material=material,
+                               overrides={lang_col: lang, text_col: _clip(text, columns, text_col)}))
+
+    rows: list[dict] = []
     for material in covered:
         roll = random.random()
         if roll < MISMATCH_RATE:
             pair = random.choice(wrong_pairs)
-            rows.append(build_row(columns, faker, material=material,
-                                   overrides={lang_col: "TR", text_col: _clip(pair["tr"], columns, text_col)}))
-            rows.append(build_row(columns, faker, material=material,
-                                   overrides={lang_col: "EN", text_col: _clip(pair["en"], columns, text_col)}))
+            _add_row(material, "TR", _pair_value_or_default(pair, "tr", defaults["translation_pairs"]))
+            _add_row(material, "EN", _pair_value_or_default(pair, "en", defaults["translation_pairs"]))
         elif roll < MISMATCH_RATE + MISSING_EN_RATE:
             pair = random.choice(translation_pairs)
-            rows.append(build_row(columns, faker, material=material,
-                                   overrides={lang_col: "TR", text_col: _clip(pair["tr"], columns, text_col)}))
+            _add_row(material, "TR", _pair_value_or_default(pair, "tr", defaults["translation_pairs"]))
         else:
             pair = random.choice(translation_pairs)
-            rows.append(build_row(columns, faker, material=material,
-                                   overrides={lang_col: "TR", text_col: _clip(pair["tr"], columns, text_col)}))
-            rows.append(build_row(columns, faker, material=material,
-                                   overrides={lang_col: "EN", text_col: _clip(pair["en"], columns, text_col)}))
+            _add_row(material, "TR", _pair_value_or_default(pair, "tr", defaults["translation_pairs"]))
+            _add_row(material, "EN", _pair_value_or_default(pair, "en", defaults["translation_pairs"]))
 
     return rows[:ROWS_PER_TABLE]
 
@@ -219,8 +249,11 @@ def generate_iasmatmop(materials: list[str], columns: list[dict], rules: dict, f
         overrides = {}
         if base_col and purchase_col:
             pair = random.choice(inconsistent) if random.random() < UNIT_MISMATCH_RATE else random.choice(consistent)
-            overrides[base_col] = _clip(pair["base_unit"], columns, base_col)
-            overrides[purchase_col] = _clip(pair["purchase_unit"], columns, purchase_col)
+            base_unit = _pair_value_or_default(pair, "base_unit", defaults["consistent_unit_pairs"])
+            purchase_unit = _pair_value_or_default(pair, "purchase_unit", defaults["consistent_unit_pairs"])
+            if base_unit and purchase_unit:
+                overrides[base_col] = _clip(base_unit, columns, base_col)
+                overrides[purchase_col] = _clip(purchase_unit, columns, purchase_col)
         rows.append(build_row(columns, faker, material=material, overrides=overrides))
     return rows
 
@@ -235,7 +268,7 @@ def _finalize(columns: list[dict], dict_rows: list[dict]) -> dict:
 
 
 def build_all_mock_data(schema: dict[str, list[dict]], rules: dict[str, dict]) -> dict[str, dict]:
-    """schema: fetch_schema() ciktisi. rules: gemini_rules.generate_all_rules() ciktisi.
+    """schema: fetch_schema() ciktisi. rules: mock_rules.generate_all_rules() ciktisi.
     Doner: {table_name: {"columns": [...], "rows": [tuple, ...]}}
     """
     faker = Faker("tr_TR")

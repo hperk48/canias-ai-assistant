@@ -2,7 +2,29 @@
   "permissions": {
     "allow": [
       "PowerShell(python --version)",
-      "PowerShell(pip --version)"
+      "PowerShell(pip --version)",
+      "Bash(./.venv/Scripts/python.exe -c ' *)",
+      "Bash(\"./.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_webapp.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_webapp.py\")",
+      "Bash(rm -f \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_webapp.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_webapp3.py\")",
+      "Bash(rm -f \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_webapp3.py\")",
+      "Bash(PYTHONIOENCODING=utf-8 ./.venv/Scripts/python.exe -c ' *)",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_ru_features.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_webapp4.py\")",
+      "Bash(rm -f \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_ru_features.py\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_webapp4.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_ru_insert_fix.py\")",
+      "Bash(PYTHONIOENCODING=utf-8 \"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_ru_insert_fix.py\")",
+      "Bash(rm -f \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_ru_insert_fix.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_retry.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_export_button.py\")",
+      "Bash(rm -f \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_export_button.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_get_columns_fallback.py\")",
+      "Bash(rm -f \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_get_columns_fallback.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_security_local_store.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_allow_live_ai.py\")",
+      "Bash(\"C:/Users/haticeperk/canias-ai-assistant/.venv/Scripts/python.exe\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_compute_scores_regression.py\")",
+      "Bash(rm -f \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_security_local_store.py\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_allow_live_ai.py\" \"C:/Users/HATICE~1/AppData/Local/Temp/claude/C--Users-haticeperk-canias-ai-assistant/f4d2f82c-460e-40de-b612-cb67b7c3bf1d/scratchpad/test_compute_scores_regression.py\")"
     ]
   }
 }

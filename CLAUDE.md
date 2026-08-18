@@ -180,3 +180,36 @@ Bu ayrım kasıtlı: üretici AI ile denetleyici/analiz eden AI aynı model olur
 Farklı modeller kullanmak, PoC'nin ikinci aşamasında (AI Master Data Kalite
 Asistanı) üretilen mock veri üzerindeki analizin, veriyi üreten mantıktan
 bağımsız ve daha güvenilir olmasını sağlar.
+
+## Aşama 1: Kural Tabanlı Kalite Analizi (`app/quality_analysis.py`)
+
+Mock veri üretildikten (Aşama 0) ve `app/fix_iasmatx_text.py` ile IASMATX
+açıklamaları gerçekçi terimlerle güncellendikten sonra, `app/quality_analysis.py`
+10.000 malzemenin **tamamı** için kalite skorları hesaplar (`extract_for_quality_check.py`
+gibi 200'lük bir örneklem değil).
+
+Bu script, "Gemini üretti, Claude denetledi" mimarisinin son parçasıdır ve önceki
+aşamalardan farklı bir prensiple çalışır: **kalite kuralları (completeness,
+translation, duplicate risk, unit consistency, ağırlıklı overall skor) Claude
+tarafından tasarlanmış sabit Python/SQL mantığıdır — bu script çalışırken hiçbir
+LLM/AI API çağrısı yapılmaz.** Deterministiktir: aynı veri için her çalıştırmada
+aynı sonucu üretir, maliyetsizdir ve tekrar tekrar çalıştırılabilir.
+
+**Güvenlik notu (gerçek şirket veritabanına bağlanıldığında eklendi):** Script
+Oracle'a **hiçbir şey yazmaz** — `IASMATBASIC`/`IASMATX`/`IASMATMOP`/`IASMATUNITS`
+sadece `SELECT` ile okunur, bu yüzden bağlı kullanıcı salt-okunur (`READ_ONLY=true`)
+olsa bile çalışır. Sonuçlar Oracle'da bir tabloya değil, yerel bir SQLite dosyasına
+(`app/reports/mat_quality_scores.db`, her çalıştırmada baştan oluşturulur) ve
+`app/reports/quality_summary.json`'a yazılır. `app/webapp.py` da skorlar için bu
+yerel dosyayı okur, Oracle'a sadece malzeme detay sayfasındaki TR/EN/RU
+açıklamaları göstermek için salt-okunur bağlanır.
+
+Ayrıca `app/webapp.py`'deki "AI ile Açıkla" ve "Doğal dilde ara" özellikleri
+(gerçek malzeme verisini/arama sorgusunu Gemini API'sine gönderirler) `.env` →
+`ALLOW_LIVE_AI` ile kapatılabilir; varsayılan **kapalı**dır — gerçek şirket
+verisiyle çalışırken kurum onayı olmadan açılmamalıdır.
+
+Böylece PoC'nin üç katmanı netleşmiş olur:
+- **Rule Engine (SQL/Python, kesin kontroller)** → `app/quality_analysis.py`
+- **AI (LLM, yorumlama/karşılaştırma)** → `app/webapp.py`'deki "AI ile Açıkla"/"Doğal dilde ara" (varsayılan kapalı, `ALLOW_LIVE_AI`)
+- **Üretici AI (Gemini)** → Aşama 0'daki mock veri kural üretiminde kullanılıyor, kalite analizine hiç karışmıyor

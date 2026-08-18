@@ -2,8 +2,8 @@
 
 Adimlar:
   1) Tablo semasini Oracle'dan okur (USER_TAB_COLUMNS - read-only metadata).
-  2) Her tablo icin Gemini'den veri uretim KURALLARI ister (10.000 satir degil,
-     kucuk bir kural/orn JSON'u - bkz. app/generators/gemini_rules.py).
+  2) Her tablo icin yerel Ollama modelinden veri uretim KURALLARI ister (10.000
+     satir degil, kucuk bir kural/orn JSON'u - bkz. app/generators/mock_rules.py).
   3) Faker + bu kurallarla her tablo icin ~10.000 satirlik mock veri uretir
      (kasitli veri kalitesi sorunlari dahil - bkz. app/generators/mock_data.py).
   4) Uretilen veriyi Oracle'a toplu (bulk insert) olarak yazar.
@@ -20,7 +20,7 @@ import time
 
 from app.config import settings
 from app.db import ReadOnlyViolation, bulk_insert
-from app.generators.gemini_rules import generate_all_rules
+from app.generators.mock_rules import generate_all_rules
 from app.generators.mock_data import build_all_mock_data
 from app.generators.schema_info import TABLES, fetch_schema
 
@@ -40,10 +40,9 @@ def main() -> None:
     if settings.read_only:
         print("HATA: READ_ONLY=true. Mock veri yazmak icin .env dosyasinda READ_ONLY=false olmali.")
         sys.exit(1)
-    if not settings.gemini_api_key:
-        print("[uyari] GEMINI_API_KEY tanimli degil, tum tablolar icin varsayilan (fallback) kurallar kullanilacak.")
-
     print(f"Hedef: {settings.oracle_dsn} (user={settings.oracle_user})\n")
+    print(f"Not: kural uretimi icin yerel Ollama ({settings.ollama_host}, model={settings.ollama_model}) "
+          "kullanilacak; ulasilamazsa varsayilan (fallback) kurallara dusulur.\n")
 
     print("1/4 Tablo semasi okunuyor (USER_TAB_COLUMNS)...")
     t0 = time.time()
@@ -52,7 +51,7 @@ def main() -> None:
         print(f"  - {table}: {len(columns)} kolon")
     print(f"   tamam ({time.time() - t0:.1f}s)\n")
 
-    print("2/4 Gemini'den veri uretim kurallari isteniyor...")
+    print("2/4 Yerel Ollama modelinden veri uretim kurallari isteniyor...")
     t0 = time.time()
     rules = generate_all_rules(schema)
     print(f"   tamam ({time.time() - t0:.1f}s)\n")
