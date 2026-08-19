@@ -71,6 +71,18 @@ from app.config import settings
 from app.generators import quality_prompts, report_docx
 from app.generators.live_ai import generate_explanation, generate_filter, generate_json
 from app.nl_query import QueryRejected, execute as nl_query_execute, generate_query_intent
+from app.translation_writeback import apply_translation
+from app.field_writeback import add_alternate_material, add_barcode, add_mrp_params, add_price, add_vendor
+from app.quality_analysis import (
+    ALL_TEXTTYPES,
+    DUPLICATE_RISK_SCORE,
+    OVERALL_WEIGHTS,
+    TEXTTYPE_LABELS,
+    score_completeness,
+    score_completeness_all_texttypes,
+    score_translation,
+    score_translation_all_texttypes,
+)
 
 app = Flask(__name__)
 
@@ -290,15 +302,19 @@ a:hover { text-decoration: underline; }
 #tab-portfoy:checked ~ #panel-portfoy { display: block; }
 .tab-panel .card:first-child { border-top-left-radius: 0; }
 
-.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 18px; }
-.kpi-card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); padding: 18px; display: flex; align-items: center; gap: 14px; transition: box-shadow 0.2s ease, transform 0.2s ease; }
-.kpi-card:hover { box-shadow: 0 4px 16px rgba(22,32,44,0.1); transform: translateY(-2px); }
-.kpi-icon { width: 32px; height: 32px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-size: 1rem; flex-shrink: 0; }
+.kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 14px; margin-bottom: 24px; }
+.kpi-card { background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 12px; box-shadow: var(--shadow); padding: 18px; display: flex; align-items: center; gap: 14px; transition: box-shadow 0.2s ease, transform 0.2s ease, border-color 0.2s ease; }
+.kpi-card:hover { box-shadow: 0 6px 20px rgba(22,32,44,0.12); transform: translateY(-2px); }
+.kpi-card:first-child { border-left-color: var(--brand); }
+.kpi-card:has(.kpi-icon.red) { border-left-color: var(--bad); }
+.kpi-card:has(.kpi-icon.amber) { border-left-color: var(--warn); }
+.kpi-card:has(.kpi-icon.purple) { border-left-color: var(--accent); }
+.kpi-icon { width: 36px; height: 36px; border-radius: 9px; display: flex; align-items: center; justify-content: center; font-size: 1.05rem; flex-shrink: 0; }
 .kpi-icon.red { background: var(--bad-bg); color: var(--bad); }
 .kpi-icon.amber { background: var(--warn-bg); color: var(--warn); }
 .kpi-icon.purple { background: var(--accent-tint); color: var(--accent); }
-.kpi-value { font-size: 1.55rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
-.kpi-label { font-size: 0.76rem; color: var(--muted); margin-top: 4px; }
+.kpi-value { font-size: 1.7rem; font-weight: 800; line-height: 1; font-variant-numeric: tabular-nums; }
+.kpi-label { font-size: 0.78rem; color: var(--muted); margin-top: 5px; }
 
 .section-heading { font-size: 1.02rem; font-weight: 700; margin: 0 0 4px; display: flex; align-items: center; gap: 8px; }
 .section-heading.bad-heading { color: var(--bad); }
@@ -309,22 +325,104 @@ a:hover { text-decoration: underline; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 18px; }
 @media (max-width: 760px) { .two-col { grid-template-columns: 1fr; } }
 
+.top-row { display: grid; grid-template-columns: minmax(260px, 340px) 1fr; gap: 18px; margin-bottom: 24px; align-items: stretch; }
+@media (max-width: 900px) { .top-row { grid-template-columns: 1fr; } }
+
+.deficiency-card {
+  background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--bad);
+  border-radius: 12px; padding: 22px; box-shadow: var(--shadow); width: 100%; box-sizing: border-box;
+  display: flex; flex-direction: column;
+}
+.deficiency-card .deficiency-head { display: flex; align-items: center; gap: 14px; margin-bottom: 18px; }
+.deficiency-card .deficiency-icon {
+  width: 44px; height: 44px; border-radius: 10px; background: var(--bad-bg); color: var(--bad);
+  display: flex; align-items: center; justify-content: center; font-size: 1.3rem; flex-shrink: 0;
+}
+.deficiency-card .deficiency-count { font-size: 1.9rem; font-weight: 800; color: var(--ink); line-height: 1; font-variant-numeric: tabular-nums; }
+.deficiency-card .deficiency-label { font-size: 0.8rem; color: var(--muted); margin-top: 4px; }
+.deficiency-card .deficiency-cta {
+  background: var(--bad); color: #fff; border: none; border-radius: 9px;
+  padding: 12px 18px; font-weight: 700; font-size: 0.9rem; text-decoration: none;
+  display: flex; align-items: center; gap: 8px; white-space: nowrap; transition: opacity 0.15s ease, transform 0.15s ease;
+}
+.deficiency-card .deficiency-cta:hover { opacity: 0.85; transform: translateY(-1px); }
+.deficiency-chips { display: flex; flex-direction: column; gap: 2px; margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--border); }
+.deficiency-chip {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px;
+  padding: 7px 4px; font-size: 0.82rem; font-weight: 600; color: var(--muted);
+  text-decoration: none; border-radius: 6px; transition: background 0.15s ease, color 0.15s ease;
+}
+.deficiency-chip:hover { background: var(--surface-alt); color: var(--ink); }
+.deficiency-chip .chip-count { color: var(--bad); font-weight: 800; font-variant-numeric: tabular-nums; }
+
+.collapsible-list summary { cursor: pointer; list-style: none; display: flex; align-items: center; gap: 8px; transition: opacity 0.15s ease; }
+.collapsible-list summary:hover { opacity: 0.7; }
+.collapsible-list summary::-webkit-details-marker { display: none; }
+.collapsible-list summary::after { content: "▾"; margin-left: auto; color: var(--faint); font-size: 0.85rem; }
+.collapsible-list[open] summary::after { content: "▴"; }
+
+/* --- /eksiklikler agaci: TEK katmanli - kategori sabit baslik, sadece
+   detay (spesifik tespit) acilir/kapanir, bkz. build_issue_tree --- */
+.issue-category { margin-bottom: 22px; }
+.issue-category-title { font-size: 0.98rem; font-weight: 700; display: flex; align-items: center; gap: 8px; margin: 0 0 10px; padding-bottom: 8px; border-bottom: 2px solid var(--border); }
+.issue-detail { border: 1px solid var(--border); border-radius: 8px; margin-bottom: 8px; overflow: hidden; background: var(--surface); transition: border-color 0.15s ease; }
+.issue-detail:hover { border-color: var(--accent); }
+.issue-detail summary {
+  list-style: none; cursor: pointer; padding: 10px 14px;
+  display: flex; align-items: center; gap: 8px; font-weight: 600; font-size: 0.86rem;
+  color: var(--ink); background: var(--surface-alt);
+}
+.issue-detail summary::-webkit-details-marker { display: none; }
+.issue-detail summary::after { content: "+"; margin-left: auto; color: var(--faint); font-size: 1rem; font-weight: 400; }
+.issue-detail[open] summary::after { content: "–"; }
+/* Matris hucresinden (#cell-...) gelen anchor linki tikladiginda, tarayici
+   [open] ozniteligini otomatik eklemeyebilir (Chrome'un yeni bir ozelligi,
+   Firefox/Safari desteklemez) - bu yuzden :target ile ICERIGI CSS'te
+   zorla goster (native <details> davranisindan bagimsiz, tum
+   tarayicilarda calisir) ve satiri vurgula. */
+.issue-detail:target { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-tint); }
+.issue-detail:target > div { display: block !important; }
+
+/* --- Dil eksikligi matrisi: 12 tekrarli blok yerine tek bakista taranan
+   kompakt bir tablo (kullanici geri bildirimi: "dagimik") --- */
+.lang-matrix { display: grid; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; margin-bottom: 24px; }
+.lang-matrix-header, .lang-matrix-row { display: grid; grid-template-columns: 120px repeat(4, 1fr); }
+.lang-matrix-header { background: var(--surface-alt); font-size: 0.72rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.lang-matrix-header > div, .lang-matrix-row > div, .lang-matrix-row > a { padding: 10px 8px; display: flex; align-items: center; justify-content: center; border-bottom: 1px solid var(--border); border-left: 1px solid var(--border); text-align: center; }
+.lang-matrix-header > div:first-child, .lang-matrix-row > div:first-child { border-left: none; justify-content: flex-start; padding-left: 14px; }
+.lang-matrix-row:last-child > * { border-bottom: none; }
+.lang-matrix-lang { font-weight: 700; font-size: 0.86rem; }
+.lang-matrix-cell {
+  font-weight: 800; font-variant-numeric: tabular-nums; font-size: 0.94rem; color: var(--bad);
+  background: var(--bad-bg); text-decoration: none; transition: opacity 0.15s ease;
+}
+.lang-matrix-cell:hover { opacity: 0.7; }
+.lang-matrix-cell.empty { color: var(--faint); background: transparent; font-weight: 400; }
+@media (max-width: 640px) {
+  .lang-matrix-header, .lang-matrix-row { grid-template-columns: 80px repeat(4, 1fr); font-size: 0.78rem; }
+}
+
 .row-list a.row-card { display: flex; }
 .row-card {
   align-items: center; gap: 14px; background: var(--surface); border: 1px solid var(--border);
-  border-radius: 10px; padding: 12px 14px;
+  border-left: 3px solid var(--border); border-radius: 10px; padding: 12px 14px;
   margin-bottom: 8px; transition: box-shadow 0.15s, transform 0.15s, border-color 0.15s;
 }
-.row-card:hover { box-shadow: var(--shadow); transform: translateY(-1px); border-color: var(--brand); text-decoration: none; }
-.row-score { width: 34px; height: 34px; border-radius: 8px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.76rem; flex-shrink: 0; font-variant-numeric: tabular-nums; }
+.row-card:hover { box-shadow: 0 4px 14px rgba(22,32,44,0.1); transform: translateY(-1px) translateX(1px); border-color: var(--brand); text-decoration: none; }
+.row-card:has(.row-score.bad) { border-left-color: var(--bad); }
+.row-card:has(.row-score.warn) { border-left-color: var(--warn); }
+.row-card:has(.row-score.good) { border-left-color: var(--good); }
+.row-score { width: 36px; height: 36px; border-radius: 9px; display: flex; align-items: center; justify-content: center; font-weight: 700; font-size: 0.78rem; flex-shrink: 0; font-variant-numeric: tabular-nums; }
 .row-main { flex: 1; min-width: 0; }
 .row-material { font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
 .row-desc { font-size: 0.8rem; color: var(--faint); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.row-chevron { color: var(--faint); font-size: 1.1rem; flex-shrink: 0; }
+.row-chevron { color: var(--faint); font-size: 1.1rem; flex-shrink: 0; transition: transform 0.15s ease; }
+.row-card:hover .row-chevron { transform: translateX(2px); color: var(--brand); }
 
-.filter-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
-.filter-row i { color: var(--faint); font-size: 1.1rem; }
-.filter-row select { padding: 10px 12px; border: 1.5px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 0.9rem; }
+.filter-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--surface-alt); border-radius: 10px; padding: 14px 16px; }
+.filter-row i { color: var(--brand); font-size: 1.2rem; }
+.filter-row select { padding: 10px 14px; border: 1.5px solid var(--border); border-radius: 999px; background: var(--surface); font-size: 0.9rem; min-width: 180px; }
+.filter-row select:focus { border-color: var(--brand); outline: none; }
 .filter-row .filter-label { color: var(--muted); font-size: 0.88rem; }
 
 .table-scroll { overflow-x: auto; }
@@ -341,6 +439,13 @@ table.data-table tr:hover td { background: var(--surface-alt); }
   font-size: 0.85rem; font-family: inherit; cursor: pointer;
 }
 .lang-report-form .btn { border-radius: 0 10px 10px 0; }
+.field-add-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.field-add-label { font-size: 0.82rem; color: var(--muted); font-weight: 600; white-space: nowrap; }
+.field-add-form input, .field-add-form select {
+  height: 34px; padding: 0 10px; border: 1.5px solid var(--border); border-radius: 8px;
+  background: var(--surface-alt); color: var(--ink); font-size: 0.82rem; font-family: inherit;
+}
+.field-add-form .btn { padding: 6px 12px; font-size: 0.78rem; }
 
 .badge { display: inline-block; padding: 4px 12px; border-radius: 999px; font-weight: 700; font-size: 0.8rem; letter-spacing: 0.02em; font-variant-numeric: tabular-nums; }
 .badge.good { background: var(--good-bg); color: var(--good); }
@@ -403,6 +508,9 @@ HEADER_BLOCK = """
         <h1>Canias AI malzeme kalite asistanı</h1>
         <p>{{ header_subtitle }}</p>
       </div>
+      <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-left:auto; white-space:nowrap;">
+        <i class="ti ti-list-tree"></i> Eksiklikler
+      </a>
     </div>
 """
 
@@ -444,48 +552,70 @@ DASHBOARD_TEMPLATE = ("""
     </div>
 
     <div class="tab-panel" id="panel-genel">
-      <div class="card">
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <svg width="64" height="64" viewBox="0 0 64 64">
-              <circle cx="32" cy="32" r="{{ gauge_radius }}" fill="none" stroke="var(--border)" stroke-width="7"/>
-              <circle cx="32" cy="32" r="{{ gauge_radius }}" fill="none" stroke="{{ stats.avg_color }}" stroke-width="7"
-                      stroke-dasharray="{{ stats.gauge_dasharray }}" stroke-linecap="round"
-                      transform="rotate(-90 32 32)"/>
-            </svg>
+      <div class="top-row">
+        <div class="deficiency-card">
+          <div class="deficiency-head">
+            <div class="deficiency-icon"><i class="ti ti-alert-triangle"></i></div>
             <div>
-              <div class="kpi-value">{{ stats.avg_overall }}</div>
-              <div class="kpi-label">Ortalama skor</div>
+              <div class="deficiency-count">{{ flagged_count }}</div>
+              <div class="deficiency-label">malzemede en az bir eksiklik/tespit var</div>
             </div>
           </div>
-          <div class="kpi-card">
-            <div class="kpi-icon red"><i class="ti ti-alert-triangle"></i></div>
-            <div>
-              <div class="kpi-value">{{ stats.review_count }}</div>
-              <div class="kpi-label">İncelenmesi gereken</div>
+          <a href="{{ url_for('issue_tree') }}" class="deficiency-cta" style="width:100%; justify-content:center; margin-bottom:14px;"><i class="ti ti-list-tree"></i> Tüm Eksiklikleri Gör</a>
+          {% if top_categories %}
+            <div class="deficiency-chips">
+              {% for cat in top_categories %}
+                <a href="{{ url_for('issue_tree', open=cat.category) }}" class="deficiency-chip">{{ cat.category }} <span class="chip-count">{{ cat.count }}</span></a>
+              {% endfor %}
             </div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-icon amber"><i class="ti ti-language"></i></div>
-            <div>
-              <div class="kpi-value">{{ stats.translation_mismatch_count }}</div>
-              <div class="kpi-label">Dil eksikliği olan</div>
+          {% endif %}
+        </div>
+
+        <div class="card" style="margin-bottom:0;">
+          <div class="kpi-grid" style="margin-bottom:0;">
+            <div class="kpi-card">
+              <svg width="64" height="64" viewBox="0 0 64 64">
+                <circle cx="32" cy="32" r="{{ gauge_radius }}" fill="none" stroke="var(--border)" stroke-width="7"/>
+                <circle cx="32" cy="32" r="{{ gauge_radius }}" fill="none" stroke="{{ stats.avg_color }}" stroke-width="7"
+                        stroke-dasharray="{{ stats.gauge_dasharray }}" stroke-linecap="round"
+                        transform="rotate(-90 32 32)"/>
+              </svg>
+              <div>
+                <div class="kpi-value">{{ stats.avg_overall }}</div>
+                <div class="kpi-label">Ortalama skor</div>
+              </div>
             </div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-icon purple"><i class="ti ti-copy"></i></div>
-            <div>
-              <div class="kpi-value">{{ stats.duplicate_risk_count }}</div>
-              <div class="kpi-label">Mükerrer risk</div>
+            <div class="kpi-card">
+              <div class="kpi-icon red"><i class="ti ti-alert-triangle"></i></div>
+              <div>
+                <div class="kpi-value">{{ stats.review_count }}</div>
+                <div class="kpi-label">İncelenmesi gereken</div>
+              </div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-icon amber"><i class="ti ti-language"></i></div>
+              <div>
+                <div class="kpi-value">{{ stats.translation_mismatch_count }}</div>
+                <div class="kpi-label">Dil eksikliği olan</div>
+              </div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-icon purple"><i class="ti ti-copy"></i></div>
+              <div>
+                <div class="kpi-value">{{ stats.duplicate_risk_count }}</div>
+                <div class="kpi-label">Mükerrer risk</div>
+              </div>
             </div>
           </div>
         </div>
       </div>
 
       <div class="two-col">
-        <div class="card">
-          <h2 class="section-heading bad-heading"><i class="ti ti-alert-triangle"></i> İncelenmesi Gereken Malzemeler</h2>
-          <p class="section-sub">En düşük Overall skorlu {{ worst|length }} malzeme</p>
+        <details class="card collapsible-list" open>
+          <summary>
+            <h2 class="section-heading bad-heading" style="margin:0;"><i class="ti ti-alert-triangle"></i> İncelenmesi Gereken Malzemeler</h2>
+          </summary>
+          <p class="section-sub" style="margin-top:8px;">En düşük Overall skorlu {{ worst|length }} malzeme</p>
           {% if allow_live_ai and worst %}
             <form method="post" action="{{ url_for('priority_reasons_route') }}" class="lang-report-form" style="margin-bottom:12px;"
                   onsubmit="var b=this.querySelector('button'); b.disabled=true; b.innerHTML='🤖 Gerekçeler hazırlanıyor...';">
@@ -512,11 +642,13 @@ DASHBOARD_TEMPLATE = ("""
               <p class="section-sub">Kayıt yok.</p>
             {% endfor %}
           </div>
-        </div>
+        </details>
 
-        <div class="card">
-          <h2 class="section-heading good-heading"><i class="ti ti-circle-check"></i> Temiz Malzemeler</h2>
-          <p class="section-sub">En yüksek Overall skorlu {{ best|length }} malzeme</p>
+        <details class="card collapsible-list" open>
+          <summary>
+            <h2 class="section-heading good-heading" style="margin:0;"><i class="ti ti-circle-check"></i> Temiz Malzemeler</h2>
+          </summary>
+          <p class="section-sub" style="margin-top:8px;">En yüksek Overall skorlu {{ best|length }} malzeme</p>
           <div class="row-list">
             {% for m in best %}
               <a class="row-card" href="{{ url_for('material_detail', material_no=m.material) }}">
@@ -531,7 +663,7 @@ DASHBOARD_TEMPLATE = ("""
               <p class="section-sub">Kayıt yok.</p>
             {% endfor %}
           </div>
-        </div>
+        </details>
       </div>
 
       <div class="card">
@@ -780,6 +912,21 @@ MATERIAL_TEMPLATE = ("""
           <div class="label">Overall Quality · Durum: {{ result.durum }}</div>
         </div>
 
+        {% if translation_write_result %}
+          <div class="notice" style="background:var(--good-bg); color:var(--good); margin-bottom:14px;">
+            ✅ {{ TEXTTYPE_LABELS.get(translation_write_result.texttype, translation_write_result.texttype) }} - {{ LANGUAGE_LABELS.get(translation_write_result.langu, translation_write_result.langu) }} açıklaması Oracle'a (IASMATX) yazıldı ({{ translation_write_result.action }}).
+          </div>
+        {% elif translation_write_error %}
+          <div class="notice" style="margin-bottom:14px;">⚠ {{ translation_write_error }}</div>
+        {% endif %}
+        {% if field_write_result %}
+          <div class="notice" style="background:var(--good-bg); color:var(--good); margin-bottom:14px;">
+            ✅ {{ field_write_result.table }} tablosuna kayıt eklendi.
+          </div>
+        {% elif field_write_error %}
+          <div class="notice" style="margin-bottom:14px;">⚠ {{ field_write_error }}</div>
+        {% endif %}
+
         <div class="table-actions" style="justify-content:flex-start; margin-top:0;">
           <a class="btn btn-outline" href="{{ url_for('material_export_docx', material_no=material_no) }}"><i class="ti ti-file-text"></i> Rapor İndir (Word)</a>
           {% if allow_live_ai %}
@@ -828,10 +975,86 @@ MATERIAL_TEMPLATE = ("""
                 {% if d.ltext %}<div class="ltext">{{ d.ltext }}</div>{% endif %}
               {% else %}
                 <div class="empty">(yok)</div>
+                {% if d.lang != 'T' %}
+                  {% if not allow_live_ai %}
+                    <p class="hint" style="margin-top:8px;">🔒 Tamamlamak için AI kapalı.</p>
+                  {% elif single_translation_lang == d.lang and single_translation_texttype == 'B' %}
+                    <form method="post" action="{{ url_for('material_apply_translation', material_no=material_no) }}" style="margin-top:8px;">
+                      <input type="hidden" name="target_langu" value="{{ d.lang }}">
+                      <input type="hidden" name="texttype" value="B">
+                      <input type="hidden" name="lang" value="{{ ai_lang }}">
+                      <textarea name="stext" maxlength="40" rows="2" style="width:100%; font-size:0.85rem; padding:6px; border-radius:6px; border:1px solid var(--border);">{{ single_translation_draft }}</textarea>
+                      {% if not allow_write_back %}
+                        <p class="hint" style="margin-top:6px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslak sadece önizleme.</p>
+                      {% else %}
+                        <button type="submit" class="btn btn-accent" style="margin-top:6px; font-size:0.78rem; padding:6px 10px;" onclick="return confirm('{{ d.label }} açıklaması Oracle\'a (IASMATX) yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Oracle'a Yaz</button>
+                      {% endif %}
+                    </form>
+                  {% else %}
+                    <form method="post" action="{{ url_for('material_generate_single_translation', material_no=material_no) }}" style="margin-top:8px;">
+                      <input type="hidden" name="target_langu" value="{{ d.lang }}">
+                      <input type="hidden" name="texttype" value="B">
+                      <input type="hidden" name="lang" value="{{ ai_lang }}">
+                      <button type="submit" class="btn btn-outline" style="font-size:0.78rem; padding:6px 10px;"><i class="ti ti-wand"></i> Tamamla</button>
+                    </form>
+                  {% endif %}
+                {% endif %}
               {% endif %}
             </div>
           {% endfor %}
         </div>
+
+        {% set other_texttypes = ['P', 'S', 'M'] %}
+        {% if descriptions_by_texttype %}
+          <details class="ai-tool">
+            <summary><i class="ti ti-file-text tool-icon"></i> Diğer Metinler (Satınalma / Satış / MRP)</summary>
+            <div class="ai-tool-body">
+              {% for tt in other_texttypes %}
+                {% set tt_descs = descriptions_by_texttype.get(tt, []) %}
+                {% if tt_descs and tt_descs|selectattr('stext')|list %}
+                  <p class="section-sub" style="margin-top:10px;"><strong>{{ TEXTTYPE_LABELS.get(tt, tt) }}</strong></p>
+                  <div class="desc-grid">
+                    {% for d in tt_descs %}
+                      <div class="desc-tile">
+                        <div class="label">{{ d.label }} ({{ d.lang }})</div>
+                        {% if d.stext %}
+                          <div class="stext">{{ d.stext }}</div>
+                          {% if d.ltext %}<div class="ltext">{{ d.ltext }}</div>{% endif %}
+                        {% else %}
+                          <div class="empty">(yok)</div>
+                          {% if d.lang != 'T' %}
+                            {% if not allow_live_ai %}
+                              <p class="hint" style="margin-top:8px;">🔒 Tamamlamak için AI kapalı.</p>
+                            {% elif single_translation_lang == d.lang and single_translation_texttype == tt %}
+                              <form method="post" action="{{ url_for('material_apply_translation', material_no=material_no) }}" style="margin-top:8px;">
+                                <input type="hidden" name="target_langu" value="{{ d.lang }}">
+                                <input type="hidden" name="texttype" value="{{ tt }}">
+                                <input type="hidden" name="lang" value="{{ ai_lang }}">
+                                <textarea name="stext" maxlength="40" rows="2" style="width:100%; font-size:0.85rem; padding:6px; border-radius:6px; border:1px solid var(--border);">{{ single_translation_draft }}</textarea>
+                                {% if not allow_write_back %}
+                                  <p class="hint" style="margin-top:6px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslak sadece önizleme.</p>
+                                {% else %}
+                                  <button type="submit" class="btn btn-accent" style="margin-top:6px; font-size:0.78rem; padding:6px 10px;" onclick="return confirm('{{ TEXTTYPE_LABELS.get(tt, tt) }} - {{ d.label }} açıklaması Oracle\'a (IASMATX) yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Oracle'a Yaz</button>
+                                {% endif %}
+                              </form>
+                            {% else %}
+                              <form method="post" action="{{ url_for('material_generate_single_translation', material_no=material_no) }}" style="margin-top:8px;">
+                                <input type="hidden" name="target_langu" value="{{ d.lang }}">
+                                <input type="hidden" name="texttype" value="{{ tt }}">
+                                <input type="hidden" name="lang" value="{{ ai_lang }}">
+                                <button type="submit" class="btn btn-outline" style="font-size:0.78rem; padding:6px 10px;"><i class="ti ti-wand"></i> Tamamla</button>
+                              </form>
+                            {% endif %}
+                          {% endif %}
+                        {% endif %}
+                      </div>
+                    {% endfor %}
+                  </div>
+                {% endif %}
+              {% endfor %}
+            </div>
+          </details>
+        {% endif %}
 
         <p class="section-title">Tespitler</p>
         {% if result.issues %}
@@ -874,6 +1097,49 @@ MATERIAL_TEMPLATE = ("""
                   <div class="score-tile"><div class="label"><i class="ti ti-settings"></i> Teknik Spesifikasyon</div><span class="badge {{ 'good' if extras.has_tech_spec_record else 'neutral' }}">{{ 'Var' if extras.has_tech_spec_record else 'Yok' }}</span></div>
                 {% endif %}
               </div>
+
+              {% if not allow_write_back %}
+                <p class="hint">🔒 Aşağıdaki alanları doldurmak şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı.</p>
+              {% else %}
+                {% if extras.vendor_count == 0 %}
+                  <form method="post" action="{{ url_for('material_add_vendor', material_no=material_no) }}" class="field-add-form">
+                    <span class="field-add-label"><i class="ti ti-truck"></i> Tedarikçi ekle:</span>
+                    <input type="text" name="vendor" placeholder="Tedarikçi kodu" required maxlength="20">
+                    <input type="text" name="priority" placeholder="Öncelik (ops.)" maxlength="10">
+                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu tedarikçi kaydı Oracle\'a (IASMATVENDORS) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                  </form>
+                {% endif %}
+                {% if extras.has_mrp_params is sameas false %}
+                  <form method="post" action="{{ url_for('material_add_mrp_params', material_no=material_no) }}" class="field-add-form">
+                    <span class="field-add-label"><i class="ti ti-clock"></i> MRP parametresi ekle:</span>
+                    <input type="text" name="warehouse" placeholder="Depo kodu" required maxlength="10">
+                    <input type="text" name="meanlead" placeholder="Lead time" required maxlength="10">
+                    <input type="text" name="norlot" placeholder="Normal lot" required maxlength="10">
+                    <input type="text" name="minlot" placeholder="Min lot" required maxlength="10">
+                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu MRP parametreleri Oracle\'a (IASMATMRPSTO) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                  </form>
+                {% endif %}
+                {% if extras.has_barcode is sameas false %}
+                  <form method="post" action="{{ url_for('material_add_barcode', material_no=material_no) }}" class="field-add-form">
+                    <span class="field-add-label"><i class="ti ti-barcode"></i> Barkod ekle:</span>
+                    <input type="text" name="barcode" placeholder="Barkod" required maxlength="30">
+                    <input type="text" name="bunit" placeholder="Birim (örn. AD)" required maxlength="10">
+                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu barkod Oracle\'a (IASMATCODES) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                  </form>
+                {% endif %}
+                {% if extras.has_price is sameas false %}
+                  <form method="post" action="{{ url_for('material_add_price', material_no=material_no) }}" class="field-add-form">
+                    <span class="field-add-label"><i class="ti ti-currency-lira"></i> Fiyat ekle:</span>
+                    <select name="price_type">
+                      <option value="std">Standart</option>
+                      <option value="var">Değişken</option>
+                    </select>
+                    <input type="text" name="value" placeholder="Fiyat değeri" required maxlength="20">
+                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu fiyat değeri Oracle\'a yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                  </form>
+                {% endif %}
+              {% endif %}
+
               {% if extras.has_picture is not none %}
                 <p class="hint">ℹ️ Görsel-açıklama uyum kontrolü şu an mümkün değil: Oracle'da sadece "görsel var mı" bilgisi (IASMATPICTURE) tutuluyor, gerçek görsel dosyasına erişimimiz yok.</p>
               {% endif %}
@@ -884,6 +1150,28 @@ MATERIAL_TEMPLATE = ("""
                     <li><span class="icon">🔁</span><span>{{ alt.alt_material }}{% if alt.text %} — {{ alt.text }}{% endif %}</span></li>
                   {% endfor %}
                 </ul>
+              {% endif %}
+              {% set official_alt_materials = (extras.official_alternates or []) | map(attribute='alt_material') | list %}
+              {% set candidate_materials = (extras.similar_materials or []) | reject('in', official_alt_materials) | list %}
+              {% if candidate_materials %}
+                <p class="section-title">Mükerrer Kayıt Adayları — Resmi Olarak Kaydet</p>
+                <p class="section-sub">
+                  Aşağıdaki malzemeler, algoritmik karşılaştırmaya göre bu malzemeyle aynı ürün olabilir.
+                  Gerçekten aynıysa "Kaydet" ile HAKMATALTER'e resmi bir alternatif/muadil kaydı olarak eklenir.
+                </p>
+                {% if not allow_write_back %}
+                  <p class="hint">🔒 Kaydetmek şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı.</p>
+                {% else %}
+                  {% for cand in candidate_materials %}
+                    <form method="post" action="{{ url_for('material_add_alternate', material_no=material_no) }}" class="field-add-form">
+                      <span class="field-add-label"><i class="ti ti-git-compare"></i> {{ cand }}</span>
+                      <input type="text" name="altmatcause" placeholder="Sebep kodu (ops.)" maxlength="10">
+                      <input type="hidden" name="alt_material" value="{{ cand }}">
+                      <input type="hidden" name="lang" value="{{ ai_lang }}">
+                      <button type="submit" class="btn btn-outline" onclick="return confirm('{{ cand }}, bu malzemenin resmi alternatifi olarak HAKMATALTER\'e kaydedilecek. Emin misiniz?');"><i class="ti ti-check"></i> Kaydet</button>
+                    </form>
+                  {% endfor %}
+                {% endif %}
               {% endif %}
               {% if extras.last_revision %}
                 <p class="section-title">Son Revizyon (HAKBAST03REVISIONS)</p>
@@ -1356,6 +1644,130 @@ def fetch_material_descriptions(material_no: str) -> dict:
         return {}
 
 
+def fetch_material_descriptions_by_texttype(material_no: str) -> dict:
+    """fetch_material_descriptions() ile ayni kaynaktan (yerel SQLite onbellek,
+    IASMATX'e HIC gitmez) ama TUM TEXTTYPE'lari (P/S/M/B - kullanici karari:
+    hepsi kullanilacak) iceren descriptions_by_texttype_json kolonunu okur.
+    Bu kolon Gorev'in eklendigi tarihten ONCE hesaplanmis eski bir yerel
+    dosyada bulunmayabilir (OperationalError) - bu durumda bos sozluk doner,
+    sayfa eski/flat "Açıklamalar" bolumuyle calismaya devam eder."""
+    try:
+        with _local_connection() as conn:
+            row = conn.execute(
+                "SELECT descriptions_by_texttype_json FROM mat_quality_scores WHERE material = ?", (material_no,)
+            ).fetchone()
+    except sqlite3.OperationalError:
+        return {}
+    if not row or not row["descriptions_by_texttype_json"]:
+        return {}
+    try:
+        return json.loads(row["descriptions_by_texttype_json"])
+    except (TypeError, ValueError):
+        return {}
+
+
+def build_descriptions_by_texttype_view(descs_by_texttype: dict) -> dict:
+    """P/S/M/B'nin HER BIRI icin build_descriptions_view ile ayni sekilde
+    sabit sirali bir dil listesi uretir (kullanici karari: 4 TEXTTYPE de
+    ayri ayri gosterilecek, bkz. proje notlari)."""
+    return {tt: build_descriptions_view(descs_by_texttype.get(tt) or {}) for tt in ALL_TEXTTYPES}
+
+
+def _update_local_cache_after_write(
+    material_no: str, target_langu: str, stext: str, ltext: str, texttype: str = "B",
+) -> None:
+    """Oracle'a basarili bir ceviri yazmadan (maker-checker onayi) SONRA, yerel
+    rapor onbellegini (mat_quality_scores.db) de gunceller - boylece kullanici
+    bir sonraki TAM 'python -m app.quality_analysis' calistirmasini beklemeden
+    sayfada 'tamamlandi' gorur. SADECE bu malzemenin Completeness/Translation/
+    Overall skorlarini ve ilgili 'X açıklaması eksik' tespitini gunceller -
+    Duplicate Risk/Classification/Unit Consistency butun veri setine bagli
+    hesaplandigi icin burada YENIDEN HESAPLANMAZ, bir sonraki tam analiz
+    calistirildiginda dogru degerine kavusur (bu satirlar zaten degismiyor).
+
+    texttype: hangi TEXTTYPE'a (P/S/M/B) yazildigi - hem descriptions_json
+    (SADECE B icin, geriye donuk uyumluluk) hem descriptions_by_texttype_json
+    (TUM texttype'lar) guncellenir; completeness/translation skorlari
+    quality_analysis.py'nin TAM calistirmasindaki gibi 4 texttype'in
+    ORTALAMASI olarak yeniden hesaplanir (kullanici karari)."""
+    with _local_connection() as conn:
+        row = conn.execute(
+            "SELECT descriptions_json, descriptions_by_texttype_json, flagged_issues, "
+            "duplicate_risk, classification, unit_consistency FROM mat_quality_scores WHERE material = ?",
+            (material_no,),
+        ).fetchone()
+        if not row:
+            return
+        try:
+            descs = json.loads(row["descriptions_json"]) if row["descriptions_json"] else {}
+        except (TypeError, ValueError):
+            descs = {}
+        try:
+            descs_by_texttype = json.loads(row["descriptions_by_texttype_json"]) if row["descriptions_by_texttype_json"] else {}
+        except (TypeError, ValueError):
+            descs_by_texttype = {}
+
+        descs_by_texttype.setdefault(texttype, {})[target_langu] = {"stext": stext, "ltext": ltext}
+        if texttype == "B":
+            descs[target_langu] = {"stext": stext, "ltext": ltext}
+
+        completeness, _ = score_completeness_all_texttypes(descs_by_texttype)
+        translation, _ = score_translation_all_texttypes(descs_by_texttype)
+        overall = round(
+            completeness * OVERALL_WEIGHTS["completeness"]
+            + translation * OVERALL_WEIGHTS["translation"]
+            + DUPLICATE_RISK_SCORE.get(row["duplicate_risk"], 50.0) * OVERALL_WEIGHTS["duplicate_risk"]
+            + (row["classification"] if row["classification"] is not None else 50.0) * OVERALL_WEIGHTS["classification"]
+            + (row["unit_consistency"] if row["unit_consistency"] is not None else 50.0) * OVERALL_WEIGHTS["unit_consistency"],
+            2,
+        )
+
+        lang_label = LANGUAGE_LABELS.get(target_langu, target_langu)
+        tt_label = TEXTTYPE_LABELS.get(texttype, texttype)
+        issues = [i.strip() for i in _to_text(row["flagged_issues"]).split(";") if i.strip()]
+        issues = [i for i in issues if i != f"{tt_label} - {lang_label} açıklaması eksik"]
+        new_flagged_issues = "; ".join(issues) if issues else None
+
+        conn.execute(
+            "UPDATE mat_quality_scores SET descriptions_json = ?, descriptions_by_texttype_json = ?, "
+            "completeness = ?, translation = ?, overall = ?, flagged_issues = ? WHERE material = ?",
+            (
+                json.dumps(descs, ensure_ascii=False),
+                json.dumps(descs_by_texttype, ensure_ascii=False),
+                completeness, translation, overall, new_flagged_issues, material_no,
+            ),
+        )
+
+
+def _update_extras_cache_after_write(material_no: str, extras_updates: dict, remove_issue_contains: list[str]) -> None:
+    """app/field_writeback.py ile basarili bir yazmadan SONRA, yerel extras_json
+    onbellegini ve flagged_issues'u gunceller - boylece sayfa bir sonraki tam
+    analiz calistirilmadan 'tamamlandi' gosterir. Bu alanlar (vendor/mrp/
+    barcode/price) Overall skoruna dahil DEGILDIR (bkz. OVERALL_WEIGHTS), bu
+    yuzden sadece extras_json + flagged_issues guncellenir, skorlar degismez."""
+    with _local_connection() as conn:
+        row = conn.execute(
+            "SELECT extras_json, flagged_issues FROM mat_quality_scores WHERE material = ?", (material_no,)
+        ).fetchone()
+        if not row:
+            return
+        try:
+            extras = json.loads(row["extras_json"]) if row["extras_json"] else {}
+        except (TypeError, ValueError):
+            extras = {}
+        extras.update(extras_updates)
+
+        issues = [i.strip() for i in _to_text(row["flagged_issues"]).split(";") if i.strip()]
+        for needle in remove_issue_contains:
+            issues = [i for i in issues if needle not in i]
+        new_flagged_issues = "; ".join(issues) if issues else None
+
+        conn.execute(
+            "UPDATE mat_quality_scores SET extras_json = ?, flagged_issues = ? WHERE material = ?",
+            (json.dumps(extras, ensure_ascii=False), new_flagged_issues, material_no),
+        )
+
+
 def fetch_material_extras(material_no: str) -> dict:
     """app/quality_analysis.py'nin HAKMATALTER/IASMATPICTURE/IASMATVENDORS/
     IASMATSTOCK/IASMATMRPSTO/IASMATCODES/HAKBAST03REVISIONS/IASFORECASTPROPOSAL
@@ -1698,6 +2110,8 @@ def _build_dashboard_context(args) -> dict:
     tek fark AI ozeti alaninin dolu olup olmadigi (bkz. asagidaki iki route)."""
     error = None
     worst, best, matgrp_options, filtered = [], [], [], []
+    flagged_count = 0
+    top_categories: list[dict] = []
     stats = {
         "total": 0, "avg_overall": "—", "avg_color": CLASS_HEX["neutral"],
         "gauge_dasharray": _gauge_dasharray(None), "last_analyzed": None,
@@ -1716,6 +2130,8 @@ def _build_dashboard_context(args) -> dict:
         matgrp_options = fetch_matgrp_options()
         if has_active_filters(filters):
             filtered = [build_summary_row(r) for r in fetch_filtered(filters)]
+        flagged_count = count_flagged_materials()
+        top_categories = top_issue_categories()
     except Exception as exc:
         error = (
             f"Veriler okunamadı ({exc}). Önce 'python -m app.quality_analysis' "
@@ -1724,7 +2140,10 @@ def _build_dashboard_context(args) -> dict:
 
     return {
         "error": error,
+        "flagged_count": flagged_count,
+        "top_categories": top_categories,
         "stats": stats,
+        "gauge_radius": GAUGE_RADIUS,
         "header_subtitle": _header_subtitle(stats),
         "worst": worst,
         "best": best,
@@ -1758,12 +2177,590 @@ _EXTRA_DASHBOARD_DEFAULTS = {
 }
 
 
+def count_flagged_materials() -> int:
+    """Dashboard'daki 'Eksiklikler' banner'i icin ucuz bir sayim - build_issue_tree()
+    gibi TUM satirlari Python'a cekip gruplamaz, sadece COUNT(*) yapar."""
+    with _local_connection() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM mat_quality_scores WHERE flagged_issues IS NOT NULL AND flagged_issues != ''"
+        ).fetchone()
+    return row["cnt"] if row else 0
+
+
+def top_issue_categories(limit: int = 6) -> list[dict]:
+    """Dashboard'daki 'Eksiklikler' kartinda onizleme olarak gosterilecek en
+    sik gorulen KATEGORILERI (build_issue_tree() ile ayni kategori mantigi -
+    ' - ' ayracinin ONCESI, orn. 'Temel açıklama') dondurur. build_issue_tree()
+    kadar detayli degildir (malzeme listesi/detay tutmaz) - sadece dashboard
+    onizlemesi icin hafif bir sayim."""
+    with _local_connection() as conn:
+        rows = conn.execute("SELECT flagged_issues FROM mat_quality_scores").fetchall()
+    counter: Counter = Counter()
+    for row in rows:
+        for issue in _to_text(row["flagged_issues"]).split(";"):
+            issue = issue.strip()
+            if not issue:
+                continue
+            # build_issue_tree() ile AYNI sira: once dinamik kalip kontrolu
+            # (bazi dinamik metinlerde " - " gecebilir, yanlis kategoriye
+            # dusmesin), sonra TEXTTYPE ayraci.
+            if _normalize_issue_detail(issue) != issue:
+                category = "Diğer Tespitler"
+            else:
+                category = issue.split(" - ", 1)[0] if " - " in issue else "Diğer Tespitler"
+            counter[category] += 1
+    return [{"category": c, "count": n} for c, n in counter.most_common(limit)]
+
+
+# Detay metninden ("Temel açıklama" kategorisi + "İtalyanca açıklaması eksik"
+# detayı) hangi TEXTTYPE/LANGU koduna karşılık geldiğini bulmak için ters
+# eşlemeler - "Hepsi İçin Taslak Oluştur" toplu işlemi (bkz. build_issue_tree)
+# bu eşlemelerle hangi malzeme+dil+texttype kombinasyonunun eksik olduğunu
+# tekrar koda çevirir.
+_TEXTTYPE_LABEL_TO_CODE = {v: k for k, v in TEXTTYPE_LABELS.items()}
+_LANGUAGE_LABEL_TO_CODE = {v: k for k, v in LANGUAGE_LABELS.items()}
+
+
+# flagged_issues icindeki bazi tespit metinleri MALZEMEYE OZGU dinamik icerik
+# tasir (orn. "Olası mükerrer kayıt: 980100008_22A017 ile benzer görünüyor." -
+# malzeme numarasi HER satirda FARKLI). build_issue_tree() bunlari OLDUGU GIBI
+# gruplama anahtari olarak kullanirsa, gercek 163K+ malzeme olceginde HER
+# malzeme kendi TEK BASINA detay dugumunu olusturur (gercek ortamda gozlemlendi:
+# 35.591 ayri "detay" - sayfa bunu render etmeye calisirken tikaniyordu). Bu
+# desenler, sabit bir etikete NORMALIZE edilir (issue_type_counter'daki AYNI
+# sabit anahtarlarla eslesecek sekilde) - detay artik "Olası mükerrer kayıt
+# (numara ile spesifik eşleşme)" gibi TEK bir dugum olur, altindaki TUM
+# malzemeler o dugumun materials listesinde toplanir.
+_DYNAMIC_ISSUE_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"^Olası mükerrer kayıt riski: "), "Olası mükerrer kayıt riski"),
+    (re.compile(r"^Olası mükerrer kayıt: .+ ile benzer görünüyor\.$"), "Olası mükerrer kayıt (numara ile spesifik eşleşme)"),
+    (re.compile(r"^\d+ tedarikçi tanımlı ama hiçbiri minimum stok taahhüdü vermemiş"), "Tedarikçi minimum stok taahhüdü yok"),
+    (re.compile(r"^Teknik spesifikasyon sayfası %"), "Teknik spesifikasyon eksik"),
+    (re.compile(r"^Malzeme grubu için beklenen teknik tablo "), "MATGRP ile teknik tablo uyumsuz"),
+]
+
+
+def _normalize_issue_detail(issue: str) -> str:
+    """Yukarida listelenen bilinen DINAMIK (malzemeye ozgu) tespit kaliplarini
+    sabit bir etikete indirger; eslesme yoksa metni OLDUGU GIBI dondurur
+    (zaten sabit metinler - orn. 'Barkod atanmamış' - icin gerek yok)."""
+    for pattern, label in _DYNAMIC_ISSUE_PATTERNS:
+        if pattern.search(issue):
+            return label
+    return issue
+
+
+def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
+    """Yerel SQLite'taki (mat_quality_scores) TUM malzemelerin flagged_issues
+    metnini okuyup, her bir ayrı tespiti iki seviyeli bir ağaca gruplar:
+    KATEGORİ (orn. 'Temel açıklama', 'Barkod') -> DETAY (spesifik tespit,
+    orn. 'İtalyanca açıklaması eksik') -> o tespite sahip malzemelerin
+    listesi. " - " ayracı olan tespitler (TEXTTYPE-dil tespitleri, bkz.
+    app/quality_analysis.py TEXTTYPE_LABELS) iki parçaya bölünür; diğerleri
+    (orn. 'Barkod atanmamış') 'Diğer Tespitler' kategorisi altında tek
+    başına bir detay düğümü olur. Yönetici revizyonu: her eksiklik türü için
+    TÜM etkilenen malzemeler ayrı bir sayfada, ağaç yapısında listelenmeli.
+
+    ÖLÇEK NOTU: gerçek 5M+ malzeme ortamında bu fonksiyon TÜM satırları
+    (material, overall, flagged_issues) tek seferde okur - küçük/orta
+    ölçekte sorun değil, ama çok büyük veri setlerinde bellek/süre açısından
+    yeniden değerlendirilmelidir (örn. sayfalama veya önceden hesaplanmış
+    bir özet tablosu). Her detay düğümündeki malzeme listesi de
+    limit_per_detail ile sınırlanır (sayfanın şişmesini önlemek için).
+
+    Döner: (categories, total_flagged_materials) - categories sayıca azalan
+    sırada [{"category", "count", "details": [{"detail","count","materials","truncated"}]}]."""
+    with _local_connection() as conn:
+        rows = conn.execute("SELECT material, overall, flagged_issues FROM mat_quality_scores").fetchall()
+
+    tree: dict[str, dict] = {}
+    total_flagged_materials = 0
+    for row in rows:
+        issues_text = _to_text(row["flagged_issues"])
+        if not issues_text:
+            continue
+        total_flagged_materials += 1
+        for issue in issues_text.split(";"):
+            issue = issue.strip()
+            if not issue:
+                continue
+            # ONCE dinamik (malzemeye ozgu) kalip kontrolu yapilir - bazi
+            # dinamik metinler (orn. benzer malzemenin ACIKLAMASINDA " - "
+            # geciyorsa) yanlislikla TEXTTYPE ayraciyla KARISABILIR, bu
+            # yuzden " - " kontrolunden ONCE calismasi gerekir.
+            normalized = _normalize_issue_detail(issue)
+            if normalized != issue:
+                category, detail = "Diğer Tespitler", normalized
+            elif " - " in issue:
+                category, detail = issue.split(" - ", 1)
+            else:
+                category, detail = "Diğer Tespitler", issue
+            cat_node = tree.setdefault(category, {"count": 0, "details": {}})
+            det_node = cat_node["details"].setdefault(detail, {"count": 0, "materials": []})
+            cat_node["count"] += 1
+            det_node["count"] += 1
+            if len(det_node["materials"]) < limit_per_detail:
+                det_node["materials"].append({"material": row["material"], "overall": row["overall"]})
+
+    categories = []
+    for category, cat_node in sorted(tree.items(), key=lambda kv: kv[1]["count"], reverse=True):
+        texttype_code = _TEXTTYPE_LABEL_TO_CODE.get(category)
+        details = []
+        for detail, det_node in sorted(cat_node["details"].items(), key=lambda kv: kv[1]["count"], reverse=True):
+            # "Hepsi İçin Taslak Oluştur" toplu işlemi (kullanıcı isteği: işi
+            # kolaylaştırmak) SADECE dil-eksikliği tespitleri için anlamlı -
+            # kategori bir TEXTTYPE'a karşılık geliyorsa VE detay "<dil>
+            # açıklaması eksik" kalıbındaysa, bu detayı toplu çeviri
+            # akışına (bkz. /eksiklikler/bulk-generate) yönlendirilebilir
+            # olarak işaretleriz.
+            langu_code = None
+            if texttype_code and detail.endswith(" açıklaması eksik"):
+                lang_label = detail[: -len(" açıklaması eksik")]
+                langu_code = _LANGUAGE_LABEL_TO_CODE.get(lang_label)
+            details.append({
+                "detail": detail, "count": det_node["count"], "materials": det_node["materials"],
+                "truncated": det_node["count"] > len(det_node["materials"]),
+                "texttype_code": texttype_code, "langu_code": langu_code,
+                "bulk_translatable": bool(texttype_code and langu_code),
+            })
+        categories.append({"category": category, "count": cat_node["count"], "details": details})
+
+    return categories, total_flagged_materials
+
+
+def split_language_matrix(categories: list[dict]) -> tuple[list[dict], list[dict]]:
+    """build_issue_tree()'nin TEXTTYPE-once gruplanmis ciktisini (Temel/
+    Satınalma/Satış/MRP basliklari altinda AYNI 3 dilin tekrar tekrar
+    listelenmesi - gorsel olarak dagimik/monoton bulundu, bkz. proje
+    notlari) DIL-once gruplanmis kompakt bir matrise donusturur: her dil
+    icin TEK bir baslik, altinda 4 TEXTTYPE hucresi (kucuk, yan yana).
+
+    TEXTTYPE'a bagli OLMAYAN diger tum tespitler (Barkod/Görsel/Mükerrer
+    vb. - build_issue_tree() bunlari zaten 'Diğer Tespitler' kategorisinde
+    veya kendi kategorisinde tutar) DEGISTIRILMEDEN, ayni duz liste
+    formatinda ayrica dondurulur.
+
+    Doner: (language_groups, other_categories)
+      language_groups: [{"language", "total", "cells": [{"texttype_label",
+        "texttype_code", "langu_code", "count", "materials", "truncated"}]}]
+      other_categories: categories ile AYNI sekil, sadece dil-matrisine
+        dahil edilen kategoriler cikarilmis hali."""
+    language_groups_map: dict[str, list[dict]] = {}
+    other_categories: list[dict] = []
+    for cat in categories:
+        texttype_label = cat["category"]
+        bulk_details = [d for d in cat["details"] if d["bulk_translatable"]]
+        non_bulk_details = [d for d in cat["details"] if not d["bulk_translatable"]]
+
+        for det in bulk_details:
+            lang_label = LANGUAGE_LABELS[det["langu_code"]]
+            language_groups_map.setdefault(lang_label, []).append({
+                "texttype_label": texttype_label, "texttype_code": det["texttype_code"],
+                "langu_code": det["langu_code"], "count": det["count"],
+                "materials": det["materials"], "truncated": det["truncated"],
+            })
+
+        if non_bulk_details:
+            other_categories.append({
+                "category": texttype_label,
+                "count": sum(d["count"] for d in non_bulk_details),
+                "details": non_bulk_details,
+            })
+
+    language_groups = []
+    for lang_label, cells in language_groups_map.items():
+        cells.sort(key=lambda c: ALL_TEXTTYPES.index(c["texttype_code"]) if c["texttype_code"] in ALL_TEXTTYPES else 99)
+        language_groups.append({
+            "language": lang_label, "total": sum(c["count"] for c in cells), "cells": cells,
+            "cells_by_texttype": {c["texttype_code"]: c for c in cells},
+        })
+    language_groups.sort(key=lambda g: g["total"], reverse=True)
+
+    return language_groups, other_categories
+
+
+ISSUE_TREE_TEMPLATE = ("""
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Eksiklikler · Canias AI Malzeme Kartı Kalite Asistanı</title>
+  __STYLE__
+</head>
+<body>
+  <div class="wrap">
+""" + HEADER_BLOCK + """
+
+    {% if error %}
+      <div class="notice">⚠ {{ error }}</div>
+    {% endif %}
+
+    <div class="card">
+      <a class="btn btn-outline" href="{{ url_for('dashboard') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Panele Dön</a>
+      {% if open_category %}
+        <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-bottom:14px; margin-left:8px; display:inline-flex;"><i class="ti ti-list-tree"></i> Tüm Eksiklikleri Gör</a>
+        <p class="section-sub">Sadece <strong>{{ open_category }}</strong> eksiklikleri gösteriliyor (toplam {{ total_flagged }} malzemeden).</p>
+      {% else %}
+        <p class="section-sub">Toplam <strong>{{ total_flagged }}</strong> malzemede en az bir tespit var.</p>
+      {% endif %}
+
+      {% if show_matrix and language_groups %}
+        <p class="section-title">Dil Eksiklikleri — Metin Türüne Göre</p>
+        <p class="section-sub">Bir sayıya tıklayınca ilgili satıra atlar. Aşağıda her satırı ayrı ayrı açıp malzemeleri görebilir, "Hepsi İçin Taslak Oluştur" ile toplu tamamlayabilirsiniz.</p>
+        <div class="lang-matrix">
+          <div class="lang-matrix-header">
+            <div>Dil</div>
+            {% for tt in ALL_TEXTTYPES %}<div>{{ TEXTTYPE_LABELS[tt] }}</div>{% endfor %}
+          </div>
+          {% for grp in language_groups %}
+            <div class="lang-matrix-row">
+              <div class="lang-matrix-lang">{{ grp.language }}</div>
+              {% for tt in ALL_TEXTTYPES %}
+                {% set cell = grp.cells_by_texttype.get(tt) %}
+                {% if cell %}
+                  <a href="#cell-{{ cell.langu_code }}-{{ cell.texttype_code }}" class="lang-matrix-cell has-value">{{ cell.count }}</a>
+                {% else %}
+                  <div class="lang-matrix-cell empty">—</div>
+                {% endif %}
+              {% endfor %}
+            </div>
+          {% endfor %}
+        </div>
+      {% endif %}
+
+      {% if language_groups %}
+        {% if open_category %}<p class="section-title">{{ open_category }} — Dile Göre</p>{% endif %}
+        {% for grp in language_groups %}
+          <div class="issue-category">
+            <h3 class="issue-category-title"><i class="ti ti-language"></i> {{ grp.language }} <span class="badge neutral" style="margin-left:8px;">{{ grp.total }}</span></h3>
+            {% for cell in grp.cells %}
+              <details class="issue-detail" id="cell-{{ cell.langu_code }}-{{ cell.texttype_code }}">
+                <summary>
+                  <i class="ti ti-file-description"></i> {{ cell.texttype_label }} <span class="badge neutral" style="margin-left:auto;">{{ cell.count }}</span>
+                </summary>
+                <div style="padding:10px 12px;">
+                  {% if allow_live_ai %}
+                    <form method="post" action="{{ url_for('issue_bulk_generate') }}" style="margin-bottom:12px;">
+                      <input type="hidden" name="texttype" value="{{ cell.texttype_code }}">
+                      <input type="hidden" name="target_langu" value="{{ cell.langu_code }}">
+                      {% for m in cell.materials %}<input type="hidden" name="materials" value="{{ m.material }}">{% endfor %}
+                      <button type="submit" class="btn btn-accent"><i class="ti ti-wand"></i> Hepsi İçin Taslak Oluştur ({{ cell.materials|length }} malzeme)</button>
+                    </form>
+                  {% endif %}
+                  <div class="row-list">
+                    {% for m in cell.materials %}
+                      <a class="row-card" href="{{ url_for('material_detail', material_no=m.material) }}">
+                        <span class="row-score badge neutral">{{ (m.overall|round|int) if m.overall is not none else '—' }}</span>
+                        <span class="row-main"><span class="row-material">{{ m.material }}</span></span>
+                        <i class="ti ti-chevron-right row-chevron"></i>
+                      </a>
+                    {% endfor %}
+                  </div>
+                  {% if cell.truncated %}
+                    <p class="hint" style="margin-top:8px;">… ve {{ cell.count - cell.materials|length }} malzeme daha (ilk {{ cell.materials|length }} tanesi gösteriliyor, toplu taslak da sadece bu {{ cell.materials|length }} malzeme içindir).</p>
+                  {% endif %}
+                </div>
+              </details>
+            {% endfor %}
+          </div>
+        {% endfor %}
+      {% endif %}
+
+      {% if other_categories %}
+        <p class="section-title">Diğer Tespitler</p>
+        {% for cat in other_categories %}
+          <div class="issue-category" id="cat-{{ cat.category|replace(' ', '_') }}">
+            <h3 class="issue-category-title"><i class="ti ti-folder tool-icon"></i> {{ cat.category }} <span class="badge neutral" style="margin-left:8px;">{{ cat.count }}</span></h3>
+            {% for det in cat.details %}
+              <details class="issue-detail">
+                <summary>
+                  <i class="ti ti-file-description"></i> {{ det.detail }} <span class="badge neutral" style="margin-left:auto;">{{ det.count }}</span>
+                </summary>
+                <div style="padding:10px 12px;">
+                  <div class="row-list">
+                    {% for m in det.materials %}
+                      <a class="row-card" href="{{ url_for('material_detail', material_no=m.material) }}">
+                        <span class="row-score badge neutral">{{ (m.overall|round|int) if m.overall is not none else '—' }}</span>
+                        <span class="row-main"><span class="row-material">{{ m.material }}</span></span>
+                        <i class="ti ti-chevron-right row-chevron"></i>
+                      </a>
+                    {% endfor %}
+                  </div>
+                  {% if det.truncated %}
+                    <p class="hint" style="margin-top:8px;">… ve {{ det.count - det.materials|length }} malzeme daha (ilk {{ det.materials|length }} tanesi gösteriliyor).</p>
+                  {% endif %}
+                </div>
+              </details>
+            {% endfor %}
+          </div>
+        {% endfor %}
+      {% endif %}
+
+      {% if not language_groups and not other_categories %}
+        <p class="no-issues">✅ Hiç tespit edilen eksiklik yok.</p>
+      {% endif %}
+    </div>
+  </div>
+</body>
+</html>
+""").replace("__STYLE__", BASE_HEAD)
+
+
+BULK_TRANSLATE_TEMPLATE = ("""
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Toplu Çeviri Onayı · Canias AI Malzeme Kartı Kalite Asistanı</title>
+  __STYLE__
+</head>
+<body>
+  <div class="wrap">
+""" + HEADER_BLOCK + """
+
+    {% if error %}
+      <div class="notice">⚠ {{ error }}</div>
+    {% endif %}
+
+    <div class="card">
+      <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
+      <h2 class="section-heading"><i class="ti ti-wand"></i> {{ texttype_label }} — {{ langu_label }} Toplu Çeviri Taslağı</h2>
+      <p class="section-sub">
+        AI her malzeme için Türkçe (referans) açıklamadan bir taslak üretti. Aşağıda gözden geçirip
+        gerekirse düzenleyin, sonra TEK seferde onaylayıp Oracle'a (IASMATX) yazın — insan onayı olmadan hiçbir şey yazılmaz.
+      </p>
+
+      {% if not allow_write_back %}
+        <p class="hint" style="margin-bottom:12px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslaklar sadece önizleme.</p>
+      {% endif %}
+
+      {% if skipped %}
+        <div class="notice" style="margin-bottom:14px;">⚠ {{ skipped|length }} malzeme atlandı (Türkçe referans açıklaması yok veya taslak üretilemedi): {{ skipped|join(', ') }}</div>
+      {% endif %}
+
+      {% if drafts %}
+        <form method="post" action="{{ url_for('issue_bulk_apply') }}">
+          <input type="hidden" name="texttype" value="{{ texttype }}">
+          <input type="hidden" name="target_langu" value="{{ target_langu }}">
+          <div class="desc-grid">
+            {% for d in drafts %}
+              <div class="desc-tile">
+                <div class="label">{{ d.material }}</div>
+                <p class="section-sub" style="margin:0 0 6px;">Referans (T): {{ d.reference_text }}</p>
+                <textarea name="stext__{{ d.material }}" maxlength="40" rows="2" style="width:100%; font-size:0.85rem; padding:6px; border-radius:6px; border:1px solid var(--border);">{{ d.draft }}</textarea>
+              </div>
+            {% endfor %}
+          </div>
+          {% if allow_write_back %}
+            <button type="submit" class="btn btn-accent" style="margin-top:16px;" onclick="return confirm('{{ drafts|length }} malzeme için {{ langu_label }} açıklaması Oracle\\'a yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Hepsini Yaz ({{ drafts|length }} malzeme)</button>
+          {% endif %}
+        </form>
+      {% else %}
+        <p class="no-issues">Taslak üretilebilecek malzeme kalmadı.</p>
+      {% endif %}
+    </div>
+  </div>
+</body>
+</html>
+""").replace("__STYLE__", BASE_HEAD)
+
+
+BULK_APPLY_RESULT_TEMPLATE = ("""
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Toplu Yazma Sonucu · Canias AI Malzeme Kartı Kalite Asistanı</title>
+  __STYLE__
+</head>
+<body>
+  <div class="wrap">
+""" + HEADER_BLOCK + """
+
+    <div class="card">
+      <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
+      <h2 class="section-heading"><i class="ti ti-database-check"></i> {{ texttype_label }} — {{ langu_label }} Toplu Yazma Sonucu</h2>
+
+      {% if results %}
+        <div class="notice" style="background:var(--good-bg); color:var(--good); margin-bottom:14px;">
+          ✅ {{ results|length }} malzeme için Oracle'a (IASMATX) başarıyla yazıldı: {{ results|join(', ') }}
+        </div>
+      {% endif %}
+      {% if errors %}
+        <div class="notice" style="margin-bottom:14px;">⚠ {{ errors|length }} hata:<br>{{ errors|join('<br>')|safe }}</div>
+      {% endif %}
+      {% if not results and not errors %}
+        <p class="no-issues">Yazılacak bir şey gönderilmedi.</p>
+      {% endif %}
+    </div>
+  </div>
+</body>
+</html>
+""").replace("__STYLE__", BASE_HEAD)
+
+
+@app.route("/eksiklikler/bulk-generate", methods=["POST"])
+def issue_bulk_generate():
+    """'Hepsi İçin Taslak Oluştur' (kullanıcı isteği: işi kolaylaştırmak) -
+    bir eksiklik detayındaki (örn. 'Temel açıklama - İtalyanca eksik') TÜM
+    malzemeler için AI taslak üretir ve TEK bir ekranda gösterir. İnsan
+    onayı (bkz. proje kuralı - AI hiçbir zaman otonom yazmaz) HALA
+    ZORUNLUDUR: burada hiçbir şey Oracle'a yazılmaz, sadece taslak
+    gösterilir. Onay/yazma adımı issue_bulk_apply()'dadır - tıpkı tekil
+    material_generate_single_translation/material_apply_translation
+    akışının aynısı, sadece N malzeme için TEK ekranda."""
+    texttype = request.form.get("texttype", "B")
+    if texttype not in ALL_TEXTTYPES:
+        texttype = "B"
+    target_langu = request.form.get("target_langu", "")
+    materials = request.form.getlist("materials")
+    texttype_label = TEXTTYPE_LABELS.get(texttype, texttype)
+    langu_label = LANGUAGE_LABELS.get(target_langu, target_langu)
+
+    drafts: list[dict] = []
+    skipped: list[str] = []
+    error = None
+
+    if not settings.allow_live_ai:
+        error = "Bu özellik şu an kapalı (ALLOW_LIVE_AI=false) — malzeme verisi AI sağlayıcısına gönderilmiyor."
+    elif target_langu not in LANGUAGE_LABELS or target_langu == "T":
+        error = "Geçersiz dil."
+    else:
+        for material_no in materials:
+            try:
+                if texttype == "B":
+                    reference_text = (fetch_material_descriptions(material_no).get("T") or {}).get("stext")
+                else:
+                    descs_by_tt = fetch_material_descriptions_by_texttype(material_no)
+                    reference_text = (descs_by_tt.get(texttype, {}).get("T") or {}).get("stext")
+                if not reference_text:
+                    skipped.append(material_no)
+                    continue
+                prompt = quality_prompts.build_single_translation_draft_prompt(
+                    material_no, reference_text, langu_label
+                )
+                draft = generate_explanation(prompt)
+                drafts.append({"material": material_no, "reference_text": reference_text, "draft": draft})
+            except Exception as exc:
+                print(f"[uyari] Toplu taslak başarısız (material={material_no}, langu={target_langu}): {exc}")
+                skipped.append(material_no)
+
+    return render_template_string(
+        BULK_TRANSLATE_TEMPLATE, header_subtitle="Toplu çeviri taslağı - gözden geçirip onaylayın",
+        texttype=texttype, target_langu=target_langu, texttype_label=texttype_label, langu_label=langu_label,
+        drafts=drafts, skipped=skipped, error=error, allow_write_back=settings.allow_write_back,
+    )
+
+
+@app.route("/eksiklikler/bulk-apply", methods=["POST"])
+def issue_bulk_apply():
+    """Toplu çeviri akışının 'checker onayı + write' adımı - kullanıcının
+    /bulk-generate ekranında gözden geçirip (gerekirse düzenlediği) TÜM
+    taslakları GERÇEKTEN IASMATX'e yazar. İki bağımsız güvenlik kapısı
+    (READ_ONLY=false VE ALLOW_WRITE_BACK=true) açık değilse hiçbir şey
+    yazılmaz - bkz. app/translation_writeback.py. Her malzeme AYRI bir
+    apply_translation() çağrısıdır (tek bir dev SQL değil) - biri
+    başarısız olursa diğerleri etkilenmez, hata listede ayrıca gösterilir."""
+    texttype = request.form.get("texttype", "B")
+    if texttype not in ALL_TEXTTYPES:
+        texttype = "B"
+    target_langu = request.form.get("target_langu", "")
+    texttype_label = TEXTTYPE_LABELS.get(texttype, texttype)
+    langu_label = LANGUAGE_LABELS.get(target_langu, target_langu)
+
+    results: list[str] = []
+    errors: list[str] = []
+
+    if not settings.allow_write_back:
+        errors.append("Bu özellik şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı.")
+    elif target_langu not in LANGUAGE_LABELS or target_langu == "T":
+        errors.append("Geçersiz dil.")
+    else:
+        for key, value in request.form.items():
+            if not key.startswith("stext__"):
+                continue
+            material_no = key[len("stext__"):]
+            stext = (value or "").strip()
+            if not stext:
+                continue
+            try:
+                apply_translation(material_no, target_langu, stext, stext, texttype=texttype)
+                _update_local_cache_after_write(material_no, target_langu, stext, stext, texttype=texttype)
+                results.append(material_no)
+            except Exception as exc:
+                print(f"[uyari] Toplu yazma başarısız (material={material_no}, langu={target_langu}): {exc}")
+                errors.append(f"{material_no}: {exc}")
+
+    return render_template_string(
+        BULK_APPLY_RESULT_TEMPLATE, header_subtitle="Toplu yazma sonucu",
+        texttype_label=texttype_label, langu_label=langu_label, results=results, errors=errors,
+    )
+
+
+@app.route("/eksiklikler")
+def issue_tree():
+    """?open=<kategori> ile gelinirse (bkz. dashboard'daki deficiency-chip
+    linkleri) sayfa SADECE o kategoriye FILTRELENIR - digerleri hic
+    GORUNMEZ (kullanici karari: 'Tüm Eksiklikleri Gör' zaten hepsini
+    gosteriyor, tek bir kategoriye tiklamak AYRI/dar bir gorunum vermeli,
+    sadece satirlari acip kapatmak degil). Parametresiz gelinirse (genel
+    'Tüm Eksiklikleri Gör' butonu) TAM liste + matris gorunur, hicbir satir
+    onceden acilmaz.
+
+    NOT: kategori bir TEXTTYPE ise (orn. 'MRP metni') dil-matrisinde O
+    TEXTTYPE'a ait HER dil satirini (Italyanca-MRP, Ispanyolca-MRP,
+    Rusca-MRP) icerir - bunlarin HEPSI gosterilir (baska texttype/dil
+    YOK), her biri kullanici acana kadar KAPALI baslar."""
+    open_category = request.args.get("open")
+    open_texttype_code = _TEXTTYPE_LABEL_TO_CODE.get(open_category)
+    try:
+        categories, total_flagged = build_issue_tree()
+        language_groups, other_categories = split_language_matrix(categories)
+        error = None
+    except Exception as exc:
+        print(f"[uyari] Eksiklik ağacı hesaplanamadı: {exc}")
+        language_groups, other_categories, total_flagged, error = [], [], 0, "Eksiklik verisi okunamadı."
+
+    show_matrix = not open_category
+    if open_texttype_code:
+        filtered_groups = []
+        for grp in language_groups:
+            cell = grp["cells_by_texttype"].get(open_texttype_code)
+            if cell:
+                filtered_groups.append({
+                    "language": grp["language"], "total": cell["count"],
+                    "cells": [cell], "cells_by_texttype": {open_texttype_code: cell},
+                })
+        language_groups = filtered_groups
+        other_categories = []
+    elif open_category:
+        other_categories = [c for c in other_categories if c["category"] == open_category]
+        language_groups = []
+
+    return render_template_string(
+        ISSUE_TREE_TEMPLATE,
+        header_subtitle=(f"Sadece: {open_category}" if open_category else "Tüm tespit edilen eksiklikler (malzeme bazında)"),
+        language_groups=language_groups, other_categories=other_categories,
+        total_flagged=total_flagged, error=error, open_category=open_category,
+        open_texttype_code=open_texttype_code, show_matrix=show_matrix,
+        allow_live_ai=settings.allow_live_ai, ALL_TEXTTYPES=ALL_TEXTTYPES, TEXTTYPE_LABELS=TEXTTYPE_LABELS,
+    )
+
+
 @app.route("/", methods=["GET"])
 def dashboard():
     ctx = _build_dashboard_context(request.args)
-    # Kullanicinin az once yaptigi eylemle ilgili sekmeyi acik getir (orn. bir
-    # filtre/dogal dil arama sonucundan geldiyse "Arama & Filtre" sekmesi).
-    active_tab = "arama" if (ctx["has_filters"] or ctx["nl_error"] or ctx["nl_disabled"]) else "genel"
+    # Kullanici karari: sayfa HER ZAMAN "Genel Bakış" ile acilmali - eskiden
+    # URL'de eski/kalinti filtre parametreleri varsa (orn. bir onceki
+    # oturumdan kalma bookmark) otomatik olarak "Arama & Filtre" sekmesine
+    # atliyordu, bu kafa karistirici bulundu. Sadece BU istekte gercekten bir
+    # dogal dil arama HATASI varsa (nl_error) kullaniciya hemen gosterilecek
+    # sekilde "Arama & Filtre" acilir - filtre/nl_disabled durumu ARTIK
+    # sekmeyi degistirmez.
+    active_tab = "arama" if ctx["nl_error"] else "genel"
     return render_template_string(
         DASHBOARD_TEMPLATE, ai_summary=None, ai_summary_error=None, active_tab=active_tab,
         **_NL_QUERY_DEFAULTS, **_EXTRA_DASHBOARD_DEFAULTS, **ctx
@@ -2038,6 +3035,15 @@ _MATERIAL_AI_DEFAULTS = {
     "spec_consistency_check": None, "spec_consistency_check_error": None,
     "spec_duplicate_check": None, "spec_duplicate_check_error": None,
     "ai_lang": "tr",
+    # Maker-checker ceviri onay/yazma akisi (bkz. app/translation_writeback.py):
+    # single_translation_* = AI'in ONERDIGI (henuz yazilmamis) taslak.
+    # translation_write_* = kullanicinin ONAYLADIKTAN SONRA Oracle'a yazma sonucu.
+    "single_translation_draft": None, "single_translation_lang": None, "single_translation_error": None,
+    "single_translation_texttype": None,
+    "translation_write_result": None, "translation_write_error": None,
+    # Tedarikci/MRP/barkod/fiyat "Ekle" akisi (bkz. app/field_writeback.py) -
+    # AI KARISMAZ, kullanicinin dogrudan girdigi deger yazilir.
+    "field_write_result": None, "field_write_error": None,
 }
 
 
@@ -2064,13 +3070,23 @@ def _render_material_page(
 ):
     ctx = dict(_MATERIAL_AI_DEFAULTS)
     ctx.update(ai_overrides)
+    descs_by_texttype: dict = {}
+    if result is not None:
+        try:
+            descs_by_texttype = fetch_material_descriptions_by_texttype(material_no)
+        except Exception as exc:
+            print(f"[uyari] TEXTTYPE bazli aciklamalar okunamadi (material={material_no}): {exc}")
     return render_template_string(
         MATERIAL_TEMPLATE, material_no=material_no, result=result, error=error,
         header_subtitle="Önceden hesaplanmış malzeme kalite skoru",
         descriptions=build_descriptions_view(descriptions),
+        descriptions_by_texttype=build_descriptions_by_texttype_view(descs_by_texttype),
+        TEXTTYPE_LABELS=TEXTTYPE_LABELS,
         extras=extras,
         allow_live_ai=settings.allow_live_ai,
+        allow_write_back=settings.allow_write_back,
         REPORT_LANGS=REPORT_LANGS,
+        LANGUAGE_LABELS=LANGUAGE_LABELS,
         **ctx,
     )
 
@@ -2203,6 +3219,282 @@ def material_suggest_translation(material_no):
         material_no, result, error, descriptions, extras,
         translation_suggestion=translation_suggestion, translation_suggestion_error=translation_suggestion_error,
         ai_lang=ai_lang,
+    )
+
+
+@app.route("/material/<material_no>/generate-single-translation", methods=["POST"])
+def material_generate_single_translation(material_no):
+    """Maker-checker akisinin 1. adimi ('maker'): eksik olan TEK bir dil icin AI
+    taslak uretir. Bu taslak HENUZ HICBIR YERE YAZILMAZ - sadece duzenlenebilir
+    bir metin kutusunda gosterilir (bkz. MATERIAL_TEMPLATE), kullanici onaylamadan
+    /apply-translation route'u tetiklenmez."""
+    result, error, descriptions, extras = _load_material_page_data(material_no)
+    ai_lang = _ai_lang_from_form()
+    target_langu = request.form.get("target_langu", "")
+    texttype = request.form.get("texttype", "B")
+    if texttype not in ALL_TEXTTYPES:
+        texttype = "B"
+    single_translation_draft = None
+    single_translation_lang = None
+    single_translation_texttype = None
+    single_translation_error = None
+
+    if result is not None:
+        if not settings.allow_live_ai:
+            single_translation_error = "Bu özellik şu an kapalı (ALLOW_LIVE_AI=false) — malzeme verisi AI sağlayıcısına gönderilmiyor."
+        elif target_langu not in LANGUAGE_LABELS or target_langu == "T":
+            single_translation_error = "Geçersiz dil."
+        else:
+            if texttype == "B":
+                reference_text = (descriptions.get("T") or {}).get("stext")
+            else:
+                descs_by_tt = fetch_material_descriptions_by_texttype(material_no)
+                reference_text = (descs_by_tt.get(texttype, {}).get("T") or {}).get("stext")
+            if not reference_text:
+                single_translation_error = "Türkçe (referans) açıklama olmadan taslak üretilemez."
+            else:
+                try:
+                    prompt = quality_prompts.build_single_translation_draft_prompt(
+                        material_no, reference_text, LANGUAGE_LABELS[target_langu]
+                    )
+                    # NOT: burada _generate_ai_text/_generate_long_ai_text KULLANILMAZ -
+                    # ai_lang (AI'in yorum/etiket dili) ile target_langu (Oracle'a
+                    # yazilacak malzeme AÇIKLAMA dili) FARKLI kavramlardir. Cikti zaten
+                    # target_langu'da isteniyor, ayrica ai_lang'e "cevrilmemeli".
+                    single_translation_draft = generate_explanation(prompt)
+                    single_translation_lang = target_langu
+                    single_translation_texttype = texttype
+                except Exception as exc:
+                    print(f"[uyari] Tekil ceviri taslagi basarisiz (material={material_no}, langu={target_langu}): {exc}")
+                    single_translation_error = "AI şu an yoğun görünüyor, birkaç saniye sonra tekrar deneyin."
+
+    return _render_material_page(
+        material_no, result, error, descriptions, extras,
+        single_translation_draft=single_translation_draft,
+        single_translation_lang=single_translation_lang,
+        single_translation_texttype=single_translation_texttype,
+        single_translation_error=single_translation_error,
+        ai_lang=ai_lang,
+    )
+
+
+@app.route("/material/<material_no>/apply-translation", methods=["POST"])
+def material_apply_translation(material_no):
+    """Maker-checker akisinin 2. adimi ('checker onayi + write'): kullanicinin
+    ekranda gorup gerekirse duzenledigi metni GERCEKTEN IASMATX'e yazar (bkz.
+    app/translation_writeback.py). Iki bagimsiz guvenlik kapisi (READ_ONLY=false
+    VE ALLOW_WRITE_BACK=true) acik degilse hicbir sey yazilmaz."""
+    result, error, descriptions, extras = _load_material_page_data(material_no)
+    ai_lang = _ai_lang_from_form()
+    target_langu = request.form.get("target_langu", "")
+    texttype = request.form.get("texttype", "B")
+    if texttype not in ALL_TEXTTYPES:
+        texttype = "B"
+    stext = (request.form.get("stext") or "").strip()
+    ltext = (request.form.get("ltext") or "").strip()
+    translation_write_result = None
+    translation_write_error = None
+
+    if result is not None:
+        if target_langu not in LANGUAGE_LABELS or target_langu == "T":
+            translation_write_error = "Geçersiz dil."
+        elif not stext:
+            translation_write_error = "Kısa açıklama (STEXT) boş olamaz."
+        elif not settings.allow_write_back:
+            translation_write_error = (
+                "Bu özellik şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı. "
+                ".env dosyasında bilerek/onayla açılmalıdır."
+            )
+        else:
+            try:
+                outcome = apply_translation(material_no, target_langu, stext, ltext or stext, texttype=texttype)
+                translation_write_result = outcome
+                _update_local_cache_after_write(material_no, target_langu, stext, ltext or stext, texttype=texttype)
+                # Yazma sonrasi sayfayi guncel (artik 'tamamlanmis') veriyle goster.
+                result, error, descriptions, extras = _load_material_page_data(material_no)
+            except Exception as exc:
+                print(f"[uyari] Ceviri yazma basarisiz (material={material_no}, langu={target_langu}): {exc}")
+                translation_write_error = f"Yazma başarısız: {exc}"
+
+    return _render_material_page(
+        material_no, result, error, descriptions, extras,
+        translation_write_result=translation_write_result,
+        translation_write_error=translation_write_error,
+        ai_lang=ai_lang,
+    )
+
+
+@app.route("/material/<material_no>/add-vendor", methods=["POST"])
+def material_add_vendor(material_no):
+    """AI KARISMAZ - kullanicinin dogrudan girdigi gercek tedarikci kodunu
+    IASMATVENDORS'a yazar (bkz. app/field_writeback.py modul docstring'i)."""
+    result, error, descriptions, extras = _load_material_page_data(material_no)
+    ai_lang = _ai_lang_from_form()
+    vendor = (request.form.get("vendor") or "").strip()
+    priority = (request.form.get("priority") or "").strip() or None
+    field_write_result = None
+    field_write_error = None
+
+    if result is not None:
+        if not vendor:
+            field_write_error = "Tedarikçi kodu boş olamaz."
+        elif not settings.allow_write_back:
+            field_write_error = "Bu özellik şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı."
+        else:
+            try:
+                field_write_result = add_vendor(material_no, vendor, priority)
+                current_count = (extras.get("vendor_count") or 0) + 1
+                _update_extras_cache_after_write(
+                    material_no, {"vendor_count": current_count}, ["Tedarikçi (vendor) atanmamış"]
+                )
+                result, error, descriptions, extras = _load_material_page_data(material_no)
+            except Exception as exc:
+                print(f"[uyari] Tedarikçi yazma başarısız (material={material_no}): {exc}")
+                field_write_error = f"Yazma başarısız: {exc}"
+
+    return _render_material_page(
+        material_no, result, error, descriptions, extras,
+        field_write_result=field_write_result, field_write_error=field_write_error, ai_lang=ai_lang,
+    )
+
+
+@app.route("/material/<material_no>/add-mrp-params", methods=["POST"])
+def material_add_mrp_params(material_no):
+    """AI KARISMAZ - kullanicinin dogrudan girdigi lead time/lot buyuklugu
+    degerlerini IASMATMRPSTO'ya yazar."""
+    result, error, descriptions, extras = _load_material_page_data(material_no)
+    ai_lang = _ai_lang_from_form()
+    warehouse = (request.form.get("warehouse") or "").strip()
+    meanlead = (request.form.get("meanlead") or "").strip()
+    norlot = (request.form.get("norlot") or "").strip()
+    minlot = (request.form.get("minlot") or "").strip()
+    field_write_result = None
+    field_write_error = None
+
+    if result is not None:
+        if not (warehouse and meanlead and norlot and minlot):
+            field_write_error = "Depo kodu, lead time, normal lot ve min lot alanlarının hepsi doldurulmalı."
+        elif not settings.allow_write_back:
+            field_write_error = "Bu özellik şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı."
+        else:
+            try:
+                field_write_result = add_mrp_params(material_no, warehouse, meanlead, norlot, minlot)
+                _update_extras_cache_after_write(
+                    material_no, {"has_mrp_params": True},
+                    ["MRP parametreleri (lead time/lot büyüklüğü) tanımlı değil"],
+                )
+                result, error, descriptions, extras = _load_material_page_data(material_no)
+            except Exception as exc:
+                print(f"[uyari] MRP parametresi yazma başarısız (material={material_no}): {exc}")
+                field_write_error = f"Yazma başarısız: {exc}"
+
+    return _render_material_page(
+        material_no, result, error, descriptions, extras,
+        field_write_result=field_write_result, field_write_error=field_write_error, ai_lang=ai_lang,
+    )
+
+
+@app.route("/material/<material_no>/add-barcode", methods=["POST"])
+def material_add_barcode(material_no):
+    """AI KARISMAZ - kullanicinin dogrudan girdigi gercek barkodu IASMATCODES'a yazar."""
+    result, error, descriptions, extras = _load_material_page_data(material_no)
+    ai_lang = _ai_lang_from_form()
+    barcode = (request.form.get("barcode") or "").strip()
+    bunit = (request.form.get("bunit") or "").strip()
+    field_write_result = None
+    field_write_error = None
+
+    if result is not None:
+        if not barcode or not bunit:
+            field_write_error = "Barkod ve birim alanlarının ikisi de doldurulmalı."
+        elif not settings.allow_write_back:
+            field_write_error = "Bu özellik şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı."
+        else:
+            try:
+                field_write_result = add_barcode(material_no, barcode, bunit)
+                _update_extras_cache_after_write(
+                    material_no, {"has_barcode": True}, ["Barkod atanmamış"]
+                )
+                result, error, descriptions, extras = _load_material_page_data(material_no)
+            except Exception as exc:
+                print(f"[uyari] Barkod yazma başarısız (material={material_no}): {exc}")
+                field_write_error = f"Yazma başarısız: {exc}"
+
+    return _render_material_page(
+        material_no, result, error, descriptions, extras,
+        field_write_result=field_write_result, field_write_error=field_write_error, ai_lang=ai_lang,
+    )
+
+
+@app.route("/material/<material_no>/add-price", methods=["POST"])
+def material_add_price(material_no):
+    """AI KARISMAZ - kullanicinin dogrudan girdigi fiyat degerini IASMATACCSTDPRICE/
+    IASMATVARPRICE'a yazar. Bu, projenin genelinde uygulanan 'fiyat DEGERLERI
+    hicbir yerde gosterilmez/okunmaz' kuralinin BILEREK/ACIKCA istenmis bir
+    istisnasidir - var olan bir fiyati okuyup gostermek DEGIL, henuz var
+    OLMAYAN bir fiyati kullanicinin kendi bildigi degerle yazmaktir."""
+    result, error, descriptions, extras = _load_material_page_data(material_no)
+    ai_lang = _ai_lang_from_form()
+    price_type = request.form.get("price_type", "std")
+    value = (request.form.get("value") or "").strip()
+    field_write_result = None
+    field_write_error = None
+
+    if result is not None:
+        if not value:
+            field_write_error = "Fiyat değeri boş olamaz."
+        elif not settings.allow_write_back:
+            field_write_error = "Bu özellik şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı."
+        else:
+            try:
+                field_write_result = add_price(material_no, price_type, value)
+                _update_extras_cache_after_write(
+                    material_no, {"has_price": True}, ["Standart/değişken fiyat tanımlı değil"]
+                )
+                result, error, descriptions, extras = _load_material_page_data(material_no)
+            except Exception as exc:
+                print(f"[uyari] Fiyat yazma başarısız (material={material_no}): {exc}")
+                field_write_error = f"Yazma başarısız: {exc}"
+
+    return _render_material_page(
+        material_no, result, error, descriptions, extras,
+        field_write_result=field_write_result, field_write_error=field_write_error, ai_lang=ai_lang,
+    )
+
+
+@app.route("/material/<material_no>/add-alternate", methods=["POST"])
+def material_add_alternate(material_no):
+    """Mukerrer risk icin 'eksik alan' yoktur - burada ADAY (alt_material)
+    zaten sistemde gercekten var olan bir malzeme numarasidir (bkz.
+    app/field_writeback.py add_alternate_material docstring'i). Kullanici
+    ekrandaki adaylardan birini onaylar, HAKMATALTER'e resmi kayit olarak
+    yazilir."""
+    result, error, descriptions, extras = _load_material_page_data(material_no)
+    ai_lang = _ai_lang_from_form()
+    alt_material = (request.form.get("alt_material") or "").strip()
+    altmatcause = (request.form.get("altmatcause") or "").strip() or None
+    field_write_result = None
+    field_write_error = None
+
+    if result is not None:
+        if not alt_material:
+            field_write_error = "Aday malzeme numarası boş olamaz."
+        elif not settings.allow_write_back:
+            field_write_error = "Bu özellik şu an kapalı (ALLOW_WRITE_BACK=false) — Oracle'a yazma devre dışı."
+        else:
+            try:
+                field_write_result = add_alternate_material(material_no, alt_material, altmatcause=altmatcause)
+                extras_alternates = list(extras.get("official_alternates") or [])
+                extras_alternates.append({"alt_material": alt_material, "text": None})
+                _update_extras_cache_after_write(material_no, {"official_alternates": extras_alternates}, [])
+                result, error, descriptions, extras = _load_material_page_data(material_no)
+            except Exception as exc:
+                print(f"[uyari] Resmi alternatif kaydı başarısız (material={material_no}, alt={alt_material}): {exc}")
+                field_write_error = f"Yazma başarısız: {exc}"
+
+    return _render_material_page(
+        material_no, result, error, descriptions, extras,
+        field_write_result=field_write_result, field_write_error=field_write_error, ai_lang=ai_lang,
     )
 
 

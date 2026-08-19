@@ -38,14 +38,69 @@ Calistirma:
 """
 
 import json
+import re
 import sqlite3
 import sys
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.db import fetch_all, get_columns, resolve_table
 from app.generators.industrial_terms import TERM_CATEGORIES
+
+# --------------------------------------------------------------------------
+# KAPSAM SABITLERI (IT/Canias uzmaniyla teyit edildi - bkz. proje sohbet
+# gecmisi): IASMATBASIC ve iliskili tablolarin BUYUK COGUNLUGUNDA MATERIAL
+# tek basina benzersiz DEGIL - ayni malzeme COMPANY/PLANT basina ve tarihli
+# versiyon (VALIDFROM/VALIDUNTIL) basina coklanmis halde duruyor. IT'nin
+# onayladigi "gecerli/guncel kayit" tanimi:
+#   COMPANY = FIXED_COMPANY (sadece '01' gecerli)
+#   PLANT IN (FIXED_PLANT, FIXED_PLANT_WILDCARD) (PLANT kolonu olan tablolarda)
+#   VALIDFROM <= SYSDATE <= VALIDUNTIL (VALIDFROM/VALIDUNTIL kolonu varsa)
+#   ISDELETE = 0 (ISDELETE kolonu varsa)
+# Bu dort kisit, HER sorguda SADECE o tabloda GERCEKTEN var olan kolonlar
+# icin uygulanir (_current_scope_clause / _build_where_clause) - orn.
+# IASMATX'te ISDELETE yok, HAK* spec tablolarinda PLANT yok, vs.
+#
+# PLANT NOTU (IASMATX'te canli veriyle dogrulandi): PLANT='01' tek basina
+# YETERSIZ - IASMATX'te TEXTTYPE='B' (temel/genel aciklama) satirlari SADECE
+# PLANT='*' altinda duruyor (tesise ozgu degil), TEXTTYPE='P'/'S'/'M' ise
+# PLANT='01' altinda. Bu yuzden PLANT icin '01' VEYA '*' (IN listesi)
+# kullanilir - kullanicinin acik tercihi (diger 10 PLANT'li tabloda da ayni
+# kural uygulanir, cunku her biri icin ayri ayri dogrulama yapilmadi;
+# IN listesi veri KAYBETMEME garantisi verir, coklanma riski COMPANY'de
+# oldugu gibi ayrica izlenir).
+#
+# MATSTAT NOTU (kullanici karari, canli veriyle olculdu): IASMATBASIC'te
+# ISDELETE=0 + tarih araligi TEK BASINA "malzeme aktif kullanimda" anlamina
+# GELMIYOR - IASMATMOP.MATSTAT alani ayri bir is/planlama durumu tasiyor
+# (gozlemlenen degerler: A=Aktif, P=Planlama, O=Obsolete/eski, B=Bloke, G/X
+# bilinmiyor). Su anki (MATSTAT'siz) 163.541 malzemelik kapsamin SADECE
+# %65.6'si (107.231) gercekten MATSTAT='A'. Kullanici, kalite analizinin
+# SADECE gercekten aktif malzemelere odaklanmasini istedi - bu yuzden
+# IASMATMOP sorgusuna (fetch_all_data/compute_global_stats/
+# iter_material_batches/fetch_material_sample) MATSTAT=FIXED_MATSTAT
+# kisitlamasi da eklenir, ve bu join'e gore FILTRELENMEYEN malzemeler
+# (P/O/B/G/X) sonuclara hic girmez.
+# --------------------------------------------------------------------------
+FIXED_COMPANY = "01"
+FIXED_PLANT = "01"
+FIXED_PLANT_WILDCARD = "*"
+FIXED_MATSTAT = "A"
+
+_column_set_cache: dict[str, set[str]] = {}
+
+
+def _table_columns_upper(table_name: str) -> set[str]:
+    """get_columns() sonucunu bellekte önbelleğe alır - sema bir script
+    çalışması sırasında değişmez, bu yüzden aynı tablo için tekrar tekrar
+    Oracle'a metadata sorgusu atmaya gerek yoktur (batch başına onlarca kez
+    çağrıldığı için bu önbellek performans açısından önemlidir)."""
+    if table_name not in _column_set_cache:
+        _column_set_cache[table_name] = {c["COLUMN_NAME"].upper() for c in get_columns(table_name)}
+    return _column_set_cache[table_name]
+
 
 REPORTS_DIR = Path(__file__).resolve().parent / "reports"
 SUMMARY_PATH = REPORTS_DIR / "quality_summary.json"
@@ -104,8 +159,10 @@ def resolve_columns() -> dict:
         "langu": _resolve_column(schema["IASMATX"], ["LANGU", "LANG_CODE", "LANG"]),
         "stext": _resolve_column(schema["IASMATX"], ["STEXT", "SHORT_TEXT", "SHORT_DESCR"]),
         "ltext": _resolve_column(schema["IASMATX"], ["LTEXT", "LONG_TEXT", "LONG_DESCR"]),
+        "texttype": _resolve_column(schema["IASMATX"], ["TEXTTYPE", "TEXT_TYPE"]),
         "mrpprocess": _resolve_column(schema["IASMATMOP"], ["MRPPROCESS", "MRP_PROCESS", "DISPO"]),
         "planner": _resolve_column(schema["IASMATMOP"], ["PLANNER", "MRP_PLANNER", "DISPO_PLANNER"]),
+        "matstat": _resolve_column(schema["IASMATMOP"], ["MATSTAT", "MAT_STAT", "MATERIAL_STATUS"]),
         "baseunit": _resolve_column(schema["IASMATUNITS"], ["BASEUNIT", "BASE_UNIT", "UNIT", "MEINH"]),
     }
 
@@ -118,12 +175,180 @@ def resolve_columns() -> dict:
 # veritabaninda hizli bir deneme/test yapmak icin.
 # --------------------------------------------------------------------------
 
-def fetch_material_sample(limit: int) -> list[str]:
-    """Hizli test icin IASMATBASIC'ten ilk `limit` malzeme numarasini ceker
-    (rastgele/siralama garantisi yok - sadece pipeline'i hizlica denemek icin)."""
+def _build_where_clause(
+    table_name: str, materials_filter: list[str] | None = None, material_range: tuple | None = None
+) -> tuple[str, dict]:
+    """Ortak filtre WHERE-clause uretici. Iki BAGIMSIZ malzeme-secimi modu:
+      - materials_filter: KUCUK (--limit test) orneklemler icin IN-clause.
+        Oracle'in ~1000 elemanlik IN-list sinirina takilmamak icin SADECE
+        --limit test yolunda kullanilir, tam/batch calistirmada KULLANILMAZ.
+      - material_range: (lo, hi) - buyuk/batch calistirmada kullanilan, IN-list
+        sinirindan tamamen bagimsiz bir MATERIAL araligi filtresi (keyset
+        sayfalamayla uretilir, bkz. iter_material_batches). lo=None ise ilk
+        batch demektir (ust sinir haric alt sinir yok).
+
+    Bunlara EK OLARAK, table_name'de GERCEKTEN var olan kolonlara gore IT
+    onayli "gecerli/guncel kayit" kisitlarini (bkz. dosya basindaki KAPSAM
+    SABITLERI notu: COMPANY='01', PLANT IN ('01','*'), VALIDFROM<=SYSDATE<=
+    VALIDUNTIL, ISDELETE=0) HER ZAMAN ekler - bu yuzden table_name ARTIK ZORUNLU bir
+    parametredir (eskiden yoktu, tek bir where_clause TUM tablolar icin
+    yeniden kullanilabiliyordu; artik HER tablo icin AYRI cagrilmalidir,
+    cunku hangi kisitlarin gecerli oldugu tablodan tabloya degisir)."""
+    clauses: list[str] = []
+    params: dict = {}
+
+    if materials_filter:
+        placeholders = ", ".join(f":m{i}" for i in range(len(materials_filter)))
+        params.update({f"m{i}": m for i, m in enumerate(materials_filter)})
+        clauses.append(f"MATERIAL IN ({placeholders})")
+    elif material_range:
+        lo, hi = material_range
+        if lo is None:
+            clauses.append("MATERIAL <= :range_hi")
+            params["range_hi"] = hi
+        else:
+            clauses.append("MATERIAL > :range_lo AND MATERIAL <= :range_hi")
+            params["range_lo"] = lo
+            params["range_hi"] = hi
+
+    col_names = _table_columns_upper(table_name)
+    if "COMPANY" in col_names:
+        clauses.append("COMPANY = :fixed_company")
+        params["fixed_company"] = FIXED_COMPANY
+    if "PLANT" in col_names:
+        clauses.append("PLANT IN (:fixed_plant, :fixed_plant_wildcard)")
+        params["fixed_plant"] = FIXED_PLANT
+        params["fixed_plant_wildcard"] = FIXED_PLANT_WILDCARD
+    if "VALIDFROM" in col_names and "VALIDUNTIL" in col_names:
+        clauses.append("VALIDFROM <= SYSDATE AND VALIDUNTIL >= SYSDATE")
+    if "ISDELETE" in col_names:
+        clauses.append("ISDELETE = 0")
+
+    if not clauses:
+        return "", {}
+    return " WHERE " + " AND ".join(clauses), params
+
+
+def _fetch_active_material_set(
+    cols: dict, material_range: tuple | None = None, materials_filter: list[str] | None = None
+) -> set[str] | None:
+    """IASMATBASIC + IASMATMOP JOIN'i uzerinden, kullanicinin onayladigi
+    "gercekten aktif malzeme" tanimina uyan (temizlenmis) MATERIAL degerlerinin
+    kumesini doner - bkz. dosya basindaki KAPSAM SABITLERI/MATSTAT NOTU.
+
+    IASMATBASIC.ISDELETE=0 + tarih araligi TEK BASINA yeterli degil: IASMATMOP.
+    MATSTAT alani AYRI bir is/planlama durumu tasir (A=Aktif, P=Planlama,
+    O=Obsolete, B=Bloke - IT/kullanici onayli). Bu fonksiyon HER IKI tabloyu
+    da (kendi COMPANY/PLANT/tarih kisitlariyla) birlikte degerlendirir.
+
+    cols['matstat'] tabloda YOKSA (orn. mock Oracle XE - MATSTAT kolonu
+    olmayabilir) None doner - cagiran taraf bunu "filtreleme UYGULANAMAZ,
+    eski davranisa devam et" olarak yorumlamalidir (geriye donuk uyumluluk)."""
+    if not cols.get("matstat"):
+        return None
+
+    t_basic = resolve_table("IASMATBASIC")
+    t_mop = resolve_table("IASMATMOP")
+    where_parts = [
+        "a.COMPANY = :fixed_company", "a.ISDELETE = 0",
+        "a.VALIDFROM <= SYSDATE", "a.VALIDUNTIL >= SYSDATE",
+        "b.COMPANY = :fixed_company",
+        "b.PLANT IN (:fixed_plant, :fixed_plant_wildcard)",
+        f"b.{cols['matstat']} = :fixed_matstat",
+        "b.VALIDFROM <= SYSDATE", "b.VALIDUNTIL >= SYSDATE",
+    ]
+    params: dict = {
+        "fixed_company": FIXED_COMPANY, "fixed_matstat": FIXED_MATSTAT,
+        "fixed_plant": FIXED_PLANT, "fixed_plant_wildcard": FIXED_PLANT_WILDCARD,
+    }
+    if materials_filter:
+        placeholders = ", ".join(f":m{i}" for i in range(len(materials_filter)))
+        params.update({f"m{i}": m for i, m in enumerate(materials_filter)})
+        where_parts.append(f"a.MATERIAL IN ({placeholders})")
+    elif material_range:
+        lo, hi = material_range
+        if lo is None:
+            where_parts.append("a.MATERIAL <= :range_hi")
+        else:
+            where_parts.append("a.MATERIAL > :range_lo AND a.MATERIAL <= :range_hi")
+            params["range_lo"] = lo
+        params["range_hi"] = hi
+
     rows = fetch_all(
-        f"SELECT MATERIAL FROM {resolve_table('IASMATBASIC')} FETCH FIRST :limit ROWS ONLY",
-        {"limit": limit},
+        f"SELECT DISTINCT a.MATERIAL FROM {t_basic} a "
+        f"JOIN {t_mop} b ON (a.COMPANY = b.COMPANY AND a.MATERIAL = b.MATERIAL) "
+        f"WHERE {' AND '.join(where_parts)}",
+        params,
+    )
+    return {_clean_material(r["MATERIAL"]) for r in rows}
+
+
+def iter_material_batches(batch_size: int):
+    """IASMATBASIC'i MATERIAL sirasina gore keyset/seek yontemiyle batch batch
+    dolasir (OFFSET DEGIL). Her batch icin (lo, hi, count) doner - lo/hi diger
+    tablolarda (IASMATX, HAK* vb.) AYNI araligi filtrelemek icin kullanilir
+    (bkz. _build_where_clause material_range), boylece Oracle'in IN-list
+    sinirina hic takilmadan 5M+ satirlik bir tabloyu parca parca islemek
+    mumkun olur.
+
+    NEDEN OFFSET DEGIL: 'OFFSET n ROWS FETCH NEXT m ROWS ONLY' n buyudukce
+    Oracle'in atlanacak n satiri yine de taramasi/saymasi gerektigi icin
+    yavaslar - batch sayisi arttikca toplam is neredeyse O(batch_sayisi^2)'ye
+    yaklasir. Keyset/seek yontemi ise her seferinde sadece 'MATERIAL > son_deger'
+    ile devam eder, batch basina maliyet (MATERIAL siralanabilir/indexli
+    oldugu surece) sabit kalir.
+
+    DIKKAT (dogrulanmamis varsayim - ilk tam calistirmada gozlemlenmeli): lo/hi
+    sinirlarinin diger tablolarda da AYNI anlama gelmesi, MATERIAL degerinin
+    TUM tablolarda ayni bosluk doldurma/genislikte saklandigini varsayar.
+    Farkli ise batch sinirinda az sayida malzeme yanlis parcaya dusebilir -
+    main() sonunda IASMATBASIC COUNT(*) ile islenen malzeme sayisi
+    karsilastirilarak bu risk otomatik/sessiz olmayacak sekilde yakalanir.
+
+    IT onayli kapsam kisitlari (COMPANY='01', ISDELETE=0, VALIDFROM<=SYSDATE
+    <=VALIDUNTIL - bkz. dosya basindaki KAPSAM SABITLERI notu) her batch icin
+    AYNI, degismeyen bir ek WHERE kosulu olarak uygulanir."""
+    table = resolve_table("IASMATBASIC")
+    scope_where, scope_params = _build_where_clause("IASMATBASIC")
+    last_material = None
+    while True:
+        joiner = " AND" if scope_where else " WHERE"
+        where = scope_where if last_material is None else f"{scope_where}{joiner} MATERIAL > :last"
+        params = dict(scope_params)
+        params["n"] = batch_size
+        if last_material is not None:
+            params["last"] = last_material
+        rows = fetch_all(
+            f"SELECT MATERIAL FROM {table}{where} ORDER BY MATERIAL FETCH FIRST :n ROWS ONLY",
+            params,
+        )
+        if not rows:
+            return
+        hi = rows[-1]["MATERIAL"]
+        yield last_material, hi, len(rows)
+        last_material = hi
+        if len(rows) < batch_size:
+            return
+
+
+def fetch_material_sample(limit: int, cols: dict | None = None) -> list[str]:
+    """Hizli test icin IASMATBASIC'ten ilk `limit` malzeme numarasini ceker
+    (rastgele/siralama garantisi yok - sadece pipeline'i hizlica denemek icin).
+    IT onayli kapsam kisitlari (COMPANY='01' vb.) burada da uygulanir.
+
+    cols verilirse VE cols['matstat'] tabloda mevcutsa, MATSTAT='A' (gercekten
+    aktif malzeme - bkz. dosya basindaki MATSTAT NOTU) filtresi de uygulanir -
+    boylece --limit test yolu, tam/batch calistirmayla AYNI kapsami kullanir."""
+    if cols is not None and cols.get("matstat"):
+        active = _fetch_active_material_set(cols)
+        return sorted(active)[:limit] if active else []
+
+    scope_where, scope_params = _build_where_clause("IASMATBASIC")
+    params = dict(scope_params)
+    params["limit"] = limit
+    rows = fetch_all(
+        f"SELECT MATERIAL FROM {resolve_table('IASMATBASIC')}{scope_where} FETCH FIRST :limit ROWS ONLY",
+        params,
     )
     return [r["MATERIAL"] for r in rows]
 
@@ -139,7 +364,9 @@ def _clean_material(value) -> str | None:
     return str(value).strip() if value is not None else value
 
 
-def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
+def fetch_extra_signals(
+    materials_filter: list[str] | None = None, material_range: tuple | None = None
+) -> dict:
     """Gercek sirket semasinda (HAUSTEMP) bulunan ama mock Oracle XE ortaminda
     OLMAYAN ek tablolardan (HAKMATALTER, IASMATPICTURE, IASMATVENDORS,
     IASMATSTOCK, IASMATMRPSTO, IASMATCODES, HAKBAST03REVISIONS,
@@ -150,7 +377,21 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
     None olarak kalir ve script hicbir hataya dusmeden calismaya devam eder.
     compute_scores() bir anahtarin None olup olmadigina bakarak ilgili
     kontrolu hic yapmaz - yani "tablo okunamadi" ile "malzemede kayit yok"
-    birbirine karismaz (None ile bos kume/sozluk arasindaki fark onemli)."""
+    birbirine karismaz (None ile bos kume/sozluk arasindaki fark onemli).
+
+    PERFORMANS NOTU: bu ~12 tablo (+ teknik spec tablolari) birbirinden
+    BAGIMSIZDIR (hicbiri digerinin sonucuna ihtiyac duymaz) - eskiden
+    SIRAYLA (biri bitince digeri baslar) okunuyordu, gercek 5M+ ortamda
+    her biri ayri bir Oracle round-trip oldugu icin bu batch basina onemli
+    bir gecikme birikimine yol aciyordu. Artik ThreadPoolExecutor ile
+    PARALEL calisiyorlar (app/db/oracle_client.py'deki connection pool
+    max=8 ile eslesecek sekilde max_workers=8) - agdaki bekleme suresi
+    Python'un GIL'i tarafindan engellenmez (I/O bound), bu yuzden threading
+    burada gercek bir kazanc saglar. Iki teknik-spec dongusu (completeness
+    + presence-only) BIRBIRINE bagimlidir (ikincisi birincinin doldurdugu
+    spec_table_by_material/tech_spec_identity'yi TAMAMLAR) - bu yuzden
+    TEK bir görev (_task_tech_spec) icinde SIRAYLA calisirlar, ama bu gorev
+    kendisi digerleriyle PARALEL calisir."""
     signals: dict = {
         "alternates": None, "has_picture": None, "vendor_count": None,
         "has_warehouse": None, "has_mrp_params": None, "has_barcode": None,
@@ -159,14 +400,10 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
         "tech_spec_identity": None, "spec_table_by_material": None,
     }
 
-    where_clause = ""
-    filter_params: dict = {}
-    if materials_filter:
-        placeholders = ", ".join(f":m{i}" for i in range(len(materials_filter)))
-        filter_params = {f"m{i}": m for i, m in enumerate(materials_filter)}
-        where_clause = f" WHERE MATERIAL IN ({placeholders})"
+    # NOT: her tablo icin _build_where_clause AYRI cagrilir - bkz. fetch_all_data'daki ayni notu.
 
-    try:
+    def _task_alternates() -> dict:
+        where_clause, filter_params = _build_where_clause("HAKMATALTER", materials_filter, material_range)
         rows = fetch_all(
             f"SELECT MATERIAL, ALTMATERIAL, ALTMATERIALSTEXT, ALTMATCAUSE, PRIORITY, ISDELETE "
             f"FROM {resolve_table('HAKMATALTER')}{where_clause}",
@@ -183,42 +420,89 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
                 "cause": r.get("ALTMATCAUSE"),
                 "priority": r.get("PRIORITY"),
             })
-        signals["alternates"] = dict(alternates)
         print(f"   HAKMATALTER: {len(rows)} kayit okundu.")
-    except Exception as exc:
-        print(f"   [atlandi] HAKMATALTER okunamadi (mock ortamda beklenen durum): {exc}")
+        return {"alternates": dict(alternates)}
 
-    try:
-        rows = fetch_all(
-            f"SELECT DISTINCT MATERIAL FROM {resolve_table('IASMATPICTURE')}{where_clause}", filter_params
-        )
-        signals["has_picture"] = {_clean_material(r["MATERIAL"]) for r in rows}
-        print(f"   IASMATPICTURE: {len(rows)} malzeme icin gorsel bulundu.")
-    except Exception as exc:
-        print(f"   [atlandi] IASMATPICTURE okunamadi (mock ortamda beklenen durum): {exc}")
+    # IASMATPICTURE/IASMATCODES/IASMATFMS/IASMATSTOCK/IASMATACCSTDPRICE/
+    # IASMATVARPRICE'in HEPSI ayni sekle sahip ("bu malzeme icin bu tabloda
+    # kayit var mi" - SELECT DISTINCT MATERIAL, ek mantik yok). Eskiden 6
+    # AYRI sorgu/round-trip idi; artik TEK bir UNION ALL sorgusunda
+    # birlestirilip SRC kolonuyla ayristiriliyor - _build_where_clause HER
+    # tablo icin AYRI cagrilir (kolonlar tablodan tabloya degisebilir) ama
+    # ureteceği sabit deger/parametreler (FIXED_COMPANY vb.) HER ZAMAN AYNI
+    # oldugu icin bind parametre isimleri birlesirken CAKISMAZ.
+    #
+    # DIKKAT (bilinen sinirlama): eskiden her tablo BAGIMSIZ try/except
+    # icindeydi (biri mock ortamda yoksa digerleri yine calisirdi). Simdi
+    # TEK sorgu oldugu icin bu 6 tablodan HERHANGI biri eksikse (orn. mock
+    # Oracle XE) sorgunun TAMAMI basarisiz olur, 6 sinyal de birden None
+    # kalir. Gercek (HAUSTEMP) ortamda hepsi var oldugu icin bu bir sorun
+    # degil - sadece mock/test ortaminda daha az "kismi basari" saglar.
+    def _task_presence_signals() -> dict:
+        specs = [
+            ("IASMATPICTURE", "has_picture"),
+            ("IASMATCODES", "has_barcode"),
+            ("IASMATFMS", "has_fms"),
+            ("IASMATSTOCK", "has_warehouse"),
+            ("IASMATACCSTDPRICE", "has_price"),
+            ("IASMATVARPRICE", "has_price"),
+        ]
+        union_parts = []
+        combined_params: dict = {}
+        for idx, (table_name, _) in enumerate(specs):
+            where_clause, params = _build_where_clause(table_name, materials_filter, material_range)
+            # Bind adlari (orn. :fixed_company) tum tablolarda AYNI DEGERE
+            # sahip oldugu icin normalde cakismadan birlesebilirdi, ama
+            # material_range kullanildiginda ayni ":range_lo"/":range_hi"
+            # ismi TEKRAR TEKRAR execute() parametrelerinde GEREKSIZ yer
+            # kaplamaz - yine de acik/garantili olmasi icin her alt-sorguya
+            # OZEL bir suffix ekleyip params'i ona gore yeniden adlandiriyoruz.
+            # DIKKAT: duz str.replace(":m1", ":m1_0") KULLANILAMAZ - materials_filter
+            # cok sayida (>=10) malzeme icerdiginde ":m1" ADI ":m10", ":m11" gibi
+            # baska bir bind adinin ICINDE de gecer (alt-string), yanlislikla onu
+            # da bozardi. \b (kelime siniri) ile SADECE TAM eslesen bind adi degisir.
+            suffixed_where = where_clause
+            suffixed_params = {}
+            for key, value in params.items():
+                new_key = f"{key}_{idx}"
+                suffixed_params[new_key] = value
+                suffixed_where = re.sub(rf":{re.escape(key)}\b", f":{new_key}", suffixed_where)
+            combined_params.update(suffixed_params)
+            union_parts.append(
+                f"SELECT '{table_name}' AS SRC, MATERIAL FROM {resolve_table(table_name)}{suffixed_where}"
+            )
+        query = " UNION ALL ".join(union_parts)
+        rows = fetch_all(query, combined_params)
+        by_source: dict[str, set] = defaultdict(set)
+        for r in rows:
+            by_source[r["SRC"]].add(_clean_material(r["MATERIAL"]))
+        result = {
+            "has_picture": by_source["IASMATPICTURE"],
+            "has_barcode": by_source["IASMATCODES"],
+            "has_fms": by_source["IASMATFMS"],
+            "has_warehouse": by_source["IASMATSTOCK"],
+            "has_price": by_source["IASMATACCSTDPRICE"] | by_source["IASMATVARPRICE"],
+        }
+        print(f"   IASMATPICTURE: {len(result['has_picture'])} malzeme icin gorsel bulundu.")
+        print(f"   IASMATCODES: {len(result['has_barcode'])} malzeme icin barkod bulundu.")
+        print(f"   IASMATFMS: {len(result['has_fms'])} malzeme icin genisletilmis kayit bulundu.")
+        print(f"   IASMATSTOCK: {len(result['has_warehouse'])} malzeme icin depo kaydi bulundu.")
+        print(f"   IASMATACCSTDPRICE/IASMATVARPRICE: {len(result['has_price'])} malzeme icin fiyat kaydi bulundu (sadece var/yok, deger okunmadi).")
+        return result
 
-    try:
+    def _task_vendors() -> dict:
+        where_clause, filter_params = _build_where_clause("IASMATVENDORS", materials_filter, material_range)
         rows = fetch_all(
             f"SELECT MATERIAL, VENDOR FROM {resolve_table('IASMATVENDORS')}{where_clause}", filter_params
         )
         vendor_sets: dict[str, set] = defaultdict(set)
         for r in rows:
             vendor_sets[_clean_material(r["MATERIAL"])].add(r.get("VENDOR"))
-        signals["vendor_count"] = {m: len(v) for m, v in vendor_sets.items()}
         print(f"   IASMATVENDORS: {len(vendor_sets)} malzeme icin tedarikci kaydi bulundu.")
-    except Exception as exc:
-        print(f"   [atlandi] IASMATVENDORS okunamadi: {exc}")
+        return {"vendor_count": {m: len(v) for m, v in vendor_sets.items()}}
 
-    try:
-        rows = fetch_all(
-            f"SELECT DISTINCT MATERIAL FROM {resolve_table('IASMATSTOCK')}{where_clause}", filter_params
-        )
-        signals["has_warehouse"] = {_clean_material(r["MATERIAL"]) for r in rows}
-        print(f"   IASMATSTOCK: {len(rows)} malzeme icin depo kaydi bulundu.")
-    except Exception as exc:
-        print(f"   [atlandi] IASMATSTOCK okunamadi: {exc}")
-
-    try:
+    def _task_mrp_params() -> dict:
+        where_clause, filter_params = _build_where_clause("IASMATMRPSTO", materials_filter, material_range)
         rows = fetch_all(
             f"SELECT MATERIAL, MEANLEAD, NORLOT, MINLOT FROM {resolve_table('IASMATMRPSTO')}{where_clause}",
             filter_params,
@@ -227,21 +511,11 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
         for r in rows:
             if (r.get("MEANLEAD") or 0) > 0 or (r.get("NORLOT") or 0) > 0 or (r.get("MINLOT") or 0) > 0:
                 has_mrp_params.add(_clean_material(r["MATERIAL"]))
-        signals["has_mrp_params"] = has_mrp_params
         print(f"   IASMATMRPSTO: {len(has_mrp_params)} malzeme icin lead time/lot degeri > 0.")
-    except Exception as exc:
-        print(f"   [atlandi] IASMATMRPSTO okunamadi: {exc}")
+        return {"has_mrp_params": has_mrp_params}
 
-    try:
-        rows = fetch_all(
-            f"SELECT DISTINCT MATERIAL FROM {resolve_table('IASMATCODES')}{where_clause}", filter_params
-        )
-        signals["has_barcode"] = {_clean_material(r["MATERIAL"]) for r in rows}
-        print(f"   IASMATCODES: {len(rows)} malzeme icin barkod bulundu.")
-    except Exception as exc:
-        print(f"   [atlandi] IASMATCODES okunamadi: {exc}")
-
-    try:
+    def _task_revision() -> dict:
+        where_clause, filter_params = _build_where_clause("HAKBAST03REVISIONS", materials_filter, material_range)
         rows = fetch_all(
             f"SELECT MATERIAL, CREATEDBY, CREATEDAT, CHANGEDBY, CHANGEDAT, HAKREVTEXT "
             f"FROM {resolve_table('HAKBAST03REVISIONS')}{where_clause}",
@@ -258,12 +532,11 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
                     "at": at,
                     "text": r.get("HAKREVTEXT"),
                 }
-        signals["last_revision"] = last_revision
         print(f"   HAKBAST03REVISIONS: {len(rows)} revizyon kaydi okundu.")
-    except Exception as exc:
-        print(f"   [atlandi] HAKBAST03REVISIONS okunamadi: {exc}")
+        return {"last_revision": last_revision}
 
-    try:
+    def _task_forecast() -> dict:
+        where_clause, filter_params = _build_where_clause("IASFORECASTPROPOSAL", materials_filter, material_range)
         rows = fetch_all(
             f"SELECT MATERIAL, FORECAST, SCORE, PROPOSALMETHOD "
             f"FROM {resolve_table('IASFORECASTPROPOSAL')}{where_clause}",
@@ -275,45 +548,13 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
             }
             for r in rows
         }
-        signals["forecast"] = forecast
         print(f"   IASFORECASTPROPOSAL: {len(forecast)} malzeme icin talep tahmini okundu.")
-    except Exception as exc:
-        print(f"   [atlandi] IASFORECASTPROPOSAL okunamadi: {exc}")
-
-    # IASMATFMS: malzemenin genisletilmis finans/satis/satinalma/bakim verisi
-    # (PRODUCER, COUNTRY, MODELNUM, MATSALACGRP, MATPURACGRP vb. 120+ alan).
-    # Hangi alanin hangi malzeme tipinde zorunlu oldugunu bilmedigimiz icin
-    # (yanlis pozitif riski yuksek), SADECE kayit var/yok seviyesinde dusuk
-    # riskli bir tamlik sinyali olarak kullaniliyor - tek tek alan kontrolu YOK.
-    try:
-        rows = fetch_all(
-            f"SELECT DISTINCT MATERIAL FROM {resolve_table('IASMATFMS')}{where_clause}", filter_params
-        )
-        signals["has_fms"] = {_clean_material(r["MATERIAL"]) for r in rows}
-        print(f"   IASMATFMS: {len(rows)} malzeme icin genisletilmis kayit bulundu.")
-    except Exception as exc:
-        print(f"   [atlandi] IASMATFMS okunamadi: {exc}")
-
-    # Fiyat tablolari (IASMATACCSTDPRICE=standart, IASMATVARPRICE=degisken):
-    # kullanicinin acik talimatiyla SADECE kayit var/yok seviyesinde - fiyat
-    # DEGERLERI hicbir zaman okunmuyor/saklanmiyor, ticari veri hassasiyeti icin.
-    try:
-        std_rows = fetch_all(
-            f"SELECT DISTINCT MATERIAL FROM {resolve_table('IASMATACCSTDPRICE')}{where_clause}", filter_params
-        )
-        var_rows = fetch_all(
-            f"SELECT DISTINCT MATERIAL FROM {resolve_table('IASMATVARPRICE')}{where_clause}", filter_params
-        )
-        signals["has_price"] = {_clean_material(r["MATERIAL"]) for r in std_rows} | {
-            _clean_material(r["MATERIAL"]) for r in var_rows
-        }
-        print(f"   IASMATACCSTDPRICE/IASMATVARPRICE: {len(signals['has_price'])} malzeme icin fiyat kaydi bulundu (sadece var/yok, deger okunmadi).")
-    except Exception as exc:
-        print(f"   [atlandi] IASMATACCSTDPRICE/IASMATVARPRICE okunamadi: {exc}")
+        return {"forecast": forecast}
 
     # HAKSUPPSTOCK: tedarikci bazli minimum stok seviyesi - kac tedarikci bu
     # malzeme icin minimum stok taahhudu vermis, bilgi amacli.
-    try:
+    def _task_supplier_min_stock() -> dict:
+        where_clause, filter_params = _build_where_clause("HAKSUPPSTOCK", materials_filter, material_range)
         rows = fetch_all(
             f"SELECT MATERIAL, VENDOR, MINSTOCK, CURRMINSTOCK, ISACTIVE "
             f"FROM {resolve_table('HAKSUPPSTOCK')}{where_clause}",
@@ -329,10 +570,8 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
                 "min_stock": r.get("MINSTOCK"),
                 "curr_min_stock": r.get("CURRMINSTOCK"),
             })
-        signals["supplier_min_stock"] = dict(supplier_min_stock)
         print(f"   HAKSUPPSTOCK: {len(supplier_min_stock)} malzeme icin tedarikci minimum stok kaydi bulundu.")
-    except Exception as exc:
-        print(f"   [atlandi] HAKSUPPSTOCK okunamadi: {exc}")
+        return {"supplier_min_stock": dict(supplier_min_stock)}
 
     # Teknik spesifikasyon tamligi: HAKPRODUCTIONSALES ve HAKSEPARATORSALES
     # tablolarinda her spesifikasyon alaninin (orn. MAXSPEED) yaninda o alanin
@@ -357,19 +596,28 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
         "HAKPRODUCTION": [("PPRODUCT", "Ürün"), ("CAPACITY", "Kapasite"), ("MAXSPEED", "Maks. Hız")],
         "HAKPRODUCTIONSALES": [("PPRODUCT", "Ürün"), ("CAPACITY", "Kapasite"), ("MAXSPEED", "Maks. Hız")],
     }
-    tech_spec_identity: dict[str, dict] = {}
     # SALES varyantlari, taban makine tipiyle ayni sinif sayilir (orn.
     # HAKSEPARATORSALES da bir "separator" makinesidir) - MATGRP dogrulamasi
     # (Gorev 23) bu normalize edilmis tablo adina gore yapilir.
     _SPEC_TABLE_NORMALIZE = {"HAKPRODUCTIONSALES": "HAKPRODUCTION", "HAKSEPARATORSALES": "HAKSEPARATOR"}
-    spec_table_by_material: dict[str, str] = {}
-
     _SPEC_COMPLETENESS_TABLES = ["HAKPRODUCTIONSALES", "HAKSEPARATORSALES"]
-    try:
+    # Diger teknik ozellik tablolari (IS<ALAN> bayragi yok, sadece kayit var/yok
+    # seviyesinde degerlendirilebilir - IASMATFMS ile ayni temkinli yaklasim).
+    _SPEC_PRESENCE_ONLY_TABLES = [
+        "HAKPRODUCTION", "HAKPRODUCTIONGENERAL", "HAKPRODUCTIONOLIVE",
+        "HAKPRODBLOWER", "HAKSCREWPRESS", "HAKSEPARATOR",
+    ]
+
+    def _task_tech_spec() -> dict:
+        # Iki dongu de AYNI (tech_spec_identity/spec_table_by_material) paylasilan
+        # sozluklere yazar VE ikincisi birincinin sonucuna bagimlidir (setdefault
+        # ile TAMAMLAR) - bu yuzden bu iki dongu BIRBIRINE gore SIRALI kalmali,
+        # ama bu _task_tech_spec() gorevinin KENDISI digerleriyle PARALEL calisir.
+        tech_spec_identity: dict[str, dict] = {}
+        spec_table_by_material: dict[str, str] = {}
         tech_spec_completeness: dict[str, dict] = {}
         for table_name in _SPEC_COMPLETENESS_TABLES:
-            table_cols = get_columns(table_name)
-            col_names = {c["COLUMN_NAME"] for c in table_cols}
+            col_names = _table_columns_upper(table_name)
             pairs = [
                 (n, n[2:]) for n in col_names
                 if n.startswith("IS") and len(n) > 2 and n[2:] in col_names
@@ -383,9 +631,10 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
             select_cols = list(dict.fromkeys(
                 ["MATERIAL"] + [c for pair in pairs for c in pair] + [f for f, _ in headline_fields]
             ))
+            spec_where, spec_params = _build_where_clause(table_name, materials_filter, material_range)
             rows = fetch_all(
-                f"SELECT {', '.join(select_cols)} FROM {resolve_table(table_name)}{where_clause}",
-                filter_params,
+                f"SELECT {', '.join(select_cols)} FROM {resolve_table(table_name)}{spec_where}",
+                spec_params,
             )
             for r in rows:
                 material = _clean_material(r["MATERIAL"])
@@ -410,30 +659,20 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
                     ]
                     if identity_fields:
                         tech_spec_identity[material] = {"table": table_name, "fields": identity_fields}
-        signals["tech_spec_completeness"] = tech_spec_completeness
         print(f"   HAKPRODUCTIONSALES/HAKSEPARATORSALES: {len(tech_spec_completeness)} malzeme icin teknik spesifikasyon tamligi hesaplandi.")
-    except Exception as exc:
-        print(f"   [atlandi] Teknik spesifikasyon tamligi hesaplanamadi: {exc}")
 
-    # Diger teknik ozellik tablolari (IS<ALAN> bayragi yok, sadece kayit var/yok
-    # seviyesinde degerlendirilebilir - IASMATFMS ile ayni temkinli yaklasim).
-    _SPEC_PRESENCE_ONLY_TABLES = [
-        "HAKPRODUCTION", "HAKPRODUCTIONGENERAL", "HAKPRODUCTIONOLIVE",
-        "HAKPRODBLOWER", "HAKSCREWPRESS", "HAKSEPARATOR",
-    ]
-    try:
         has_tech_spec_record: set = set()
         for table_name in _SPEC_PRESENCE_ONLY_TABLES:
-            table_cols = get_columns(table_name)
-            col_names = {c["COLUMN_NAME"] for c in table_cols}
+            col_names = _table_columns_upper(table_name)
             headline_fields = [
                 (col, label) for col, label in _TECH_SPEC_HEADLINE_FIELDS.get(table_name, [])
                 if col in col_names
             ]
             select_cols = list(dict.fromkeys(["MATERIAL"] + [f for f, _ in headline_fields]))
+            spec_where, spec_params = _build_where_clause(table_name, materials_filter, material_range)
             rows = fetch_all(
-                f"SELECT DISTINCT {', '.join(select_cols)} FROM {resolve_table(table_name)}{where_clause}",
-                filter_params,
+                f"SELECT DISTINCT {', '.join(select_cols)} FROM {resolve_table(table_name)}{spec_where}",
+                spec_params,
             )
             for r in rows:
                 material = _clean_material(r["MATERIAL"])
@@ -446,12 +685,33 @@ def fetch_extra_signals(materials_filter: list[str] | None = None) -> dict:
                 ]
                 if identity_fields:
                     tech_spec_identity[material] = {"table": table_name, "fields": identity_fields}
-        signals["has_tech_spec_record"] = has_tech_spec_record
-        signals["tech_spec_identity"] = tech_spec_identity
-        signals["spec_table_by_material"] = spec_table_by_material
         print(f"   HAKPRODUCTION/HAKSCREWPRESS/HAKSEPARATOR/vb.: {len(has_tech_spec_record)} malzeme icin teknik ozellik kaydi bulundu, {len(tech_spec_identity)} icin baslik alanlari (model/kapasite/guc) cikarildi.")
-    except Exception as exc:
-        print(f"   [atlandi] Teknik ozellik kayitlari okunamadi: {exc}")
+
+        return {
+            "tech_spec_completeness": tech_spec_completeness,
+            "has_tech_spec_record": has_tech_spec_record,
+            "tech_spec_identity": tech_spec_identity,
+            "spec_table_by_material": spec_table_by_material,
+        }
+
+    tasks = {
+        "HAKMATALTER": _task_alternates,
+        "IASMATPICTURE/IASMATCODES/IASMATFMS/IASMATSTOCK/fiyat (UNION ALL)": _task_presence_signals,
+        "IASMATVENDORS": _task_vendors,
+        "IASMATMRPSTO": _task_mrp_params,
+        "HAKBAST03REVISIONS": _task_revision,
+        "IASFORECASTPROPOSAL": _task_forecast,
+        "HAKSUPPSTOCK": _task_supplier_min_stock,
+        "teknik spesifikasyon tablolari": _task_tech_spec,
+    }
+    with ThreadPoolExecutor(max_workers=8) as executor:
+        future_to_label = {executor.submit(fn): label for label, fn in tasks.items()}
+        for future in as_completed(future_to_label):
+            label = future_to_label[future]
+            try:
+                signals.update(future.result())
+            except Exception as exc:
+                print(f"   [atlandi] {label} okunamadi (mock ortamda beklenen durum olabilir): {exc}")
 
     return signals
 
@@ -472,21 +732,14 @@ def compute_portfolio_insights(materials_filter: list[str] | None = None, top_n:
 
     Tek bir malzemeye ozgu degildir, bu yuzden compute_scores()/results
     icine degil, ayri bir dosyaya (PORTFOLIO_INSIGHTS_PATH) yazilir."""
-    where_clause = ""
-    filter_params: dict = {}
-    if materials_filter:
-        placeholders = ", ".join(f":m{i}" for i in range(len(materials_filter)))
-        where_clause = f" WHERE MATERIAL IN ({placeholders})"
-        filter_params = {f"m{i}": m for i, m in enumerate(materials_filter)}
-
     insights: list[dict] = []
     for table_name in _PORTFOLIO_INSIGHT_TABLES:
         try:
-            table_cols = get_columns(table_name)
-            col_names = {c["COLUMN_NAME"] for c in table_cols}
+            col_names = _table_columns_upper(table_name)
             is_cols = sorted(n for n in col_names if n.startswith("IS") and len(n) > 2 and n[2:] in col_names)
             if not is_cols:
                 continue
+            where_clause, filter_params = _build_where_clause(table_name, materials_filter)
             rows = fetch_all(
                 f"SELECT {', '.join(is_cols)} FROM {resolve_table(table_name)}{where_clause}", filter_params
             )
@@ -530,41 +783,74 @@ def check_hakmatxlang_languages() -> None:
         print(f"   [atlandi] HAKMATXLANG okunamadi: {exc}")
 
 
-def fetch_all_data(cols: dict, materials_filter: list[str] | None = None) -> tuple[dict, dict, dict, dict]:
-    where_clause = ""
-    filter_params: dict = {}
-    if materials_filter:
-        placeholders = ", ".join(f":m{i}" for i in range(len(materials_filter)))
-        filter_params = {f"m{i}": m for i, m in enumerate(materials_filter)}
-        where_clause = f" WHERE MATERIAL IN ({placeholders})"
-
+def fetch_all_data(
+    cols: dict, materials_filter: list[str] | None = None, material_range: tuple | None = None
+) -> tuple[dict, dict, dict, dict, dict]:
+    # NOT: her tablo icin _build_where_clause AYRI cagrilir - COMPANY/PLANT/
+    # gecerlilik kisitlari tablodan tabloya degisir (bkz. dosya basindaki
+    # KAPSAM SABITLERI notu ve _build_where_clause docstring'i), bu yuzden
+    # TEK bir where_clause TUM tablolar icin yeniden kullanilamaz.
+    basic_where, basic_params = _build_where_clause("IASMATBASIC", materials_filter, material_range)
     basic_select = ["MATERIAL"] + [c for c in (cols["matgrp"], cols["matclass"], cols["skunit"], cols["createdat"]) if c]
     basic_rows = fetch_all(
-        f"SELECT {', '.join(basic_select)} FROM {resolve_table('IASMATBASIC')}{where_clause}", filter_params
+        f"SELECT {', '.join(basic_select)} FROM {resolve_table('IASMATBASIC')}{basic_where}", basic_params
     )
     basic_by_material = {}
     for r in basic_rows:
         r["MATERIAL"] = _clean_material(r["MATERIAL"])
         basic_by_material[r["MATERIAL"]] = r
 
+    # MATSTAT filtresi (kullanici karari - bkz. dosya basindaki MATSTAT NOTU):
+    # IASMATMOP.MATSTAT='A' olmayan (Planlama/Obsolete/Bloke) malzemeler
+    # kapsamdan cikarilir. active_materials None ise (orn. mock ortamda
+    # MATSTAT kolonu yok) HICBIR SEY FILTRELENMEZ - eski davranis korunur.
+    active_materials = _fetch_active_material_set(cols, material_range, materials_filter)
+    if active_materials is not None:
+        for material in list(basic_by_material.keys()):
+            if material not in active_materials:
+                del basic_by_material[material]
+
+    # IASMATX'te malzeme+dil basina TEK satir YOK - TEXTTYPE'a gore (IT
+    # onayli: P=Satinalma, S=Satis, M=MRP, B=Temel aciklama) BIRDEN FAZLA
+    # aciklama satiri var, HEPSI kullanilacak (kullanici karari). Bu yuzden
+    # TEXTTYPE filtresi UYGULANMAZ - TUM texttype satirlari okunur ve IKI
+    # AYRI yapida tutulur:
+    #   descriptions_by_material: DUZ (texttype yok), SADECE 'B' - webapp.py'nin
+    #     bugunku tek-dil-bazli UI'si ve translation_writeback.py'nin B'ye
+    #     sabitlenmis yazma akisiyla GERIYE DONUK UYUMLULUK icin degistirilmedi.
+    #   descriptions_by_texttype_material: YENI, {material: {texttype: {langu: {...}}}}
+    #     - SADECE skorlama (score_completeness_all_texttypes/
+    #     score_translation_all_texttypes) tarafindan kullanilir.
+    ALL_TEXTTYPES = ["B", "P", "S", "M"]
+    x_where, x_params = _build_where_clause("IASMATX", materials_filter, material_range)
+    has_texttype_col = bool(cols.get("texttype"))
+
     descriptions_by_material: dict[str, dict] = defaultdict(dict)
+    descriptions_by_texttype_material: dict[str, dict] = defaultdict(lambda: defaultdict(dict))
     if cols["langu"] and (cols["stext"] or cols["ltext"]):
         x_select = ["MATERIAL", cols["langu"]] + [c for c in (cols["stext"], cols["ltext"]) if c]
+        if has_texttype_col:
+            x_select.append(cols["texttype"])
         x_rows = fetch_all(
-            f"SELECT {', '.join(x_select)} FROM {resolve_table('IASMATX')}{where_clause}", filter_params
+            f"SELECT {', '.join(x_select)} FROM {resolve_table('IASMATX')}{x_where}", x_params
         )
         for row in x_rows:
             material = _clean_material(row["MATERIAL"])
-            descriptions_by_material[material][row[cols["langu"]]] = {
+            texttype = row.get(cols["texttype"]) if has_texttype_col else "B"
+            entry = {
                 "stext": row.get(cols["stext"]) if cols["stext"] else None,
                 "ltext": row.get(cols["ltext"]) if cols["ltext"] else None,
             }
+            descriptions_by_texttype_material[material][texttype][row[cols["langu"]]] = entry
+            if texttype == "B":
+                descriptions_by_material[material][row[cols["langu"]]] = entry
 
     mrp_by_material: dict[str, dict] = {}
     if cols["mrpprocess"] or cols["planner"]:
+        mop_where, mop_params = _build_where_clause("IASMATMOP", materials_filter, material_range)
         mop_select = ["MATERIAL"] + [c for c in (cols["mrpprocess"], cols["planner"]) if c]
         mop_rows = fetch_all(
-            f"SELECT {', '.join(mop_select)} FROM {resolve_table('IASMATMOP')}{where_clause}", filter_params
+            f"SELECT {', '.join(mop_select)} FROM {resolve_table('IASMATMOP')}{mop_where}", mop_params
         )
         for row in mop_rows:
             material = _clean_material(row["MATERIAL"])
@@ -575,12 +861,13 @@ def fetch_all_data(cols: dict, materials_filter: list[str] | None = None) -> tup
 
     unit_by_material: dict[str, str] = {}
     if cols["baseunit"]:
+        unit_where, unit_params = _build_where_clause("IASMATUNITS", materials_filter, material_range)
         unit_rows = fetch_all(
-            f"SELECT MATERIAL, {cols['baseunit']} FROM {resolve_table('IASMATUNITS')}{where_clause}", filter_params
+            f"SELECT MATERIAL, {cols['baseunit']} FROM {resolve_table('IASMATUNITS')}{unit_where}", unit_params
         )
         unit_by_material = {_clean_material(r["MATERIAL"]): r[cols["baseunit"]] for r in unit_rows}
 
-    return basic_by_material, descriptions_by_material, mrp_by_material, unit_by_material
+    return basic_by_material, descriptions_by_material, mrp_by_material, unit_by_material, descriptions_by_texttype_material
 
 
 # --------------------------------------------------------------------------
@@ -604,6 +891,132 @@ def _first_word(text) -> str | None:
         return None
     text = str(text).strip()
     return text.split()[0].upper() if text else None
+
+
+# Mukerrer risk grubu + spec-tablo normalizasyonu icin ortak sabitler
+# (compute_global_stats, compute_group_stats_from_memory VE fetch_extra_signals
+# icindeki spec-tablo bolumu ayni normalizasyonu kullanir).
+_SPEC_TABLE_NORMALIZE = {"HAKPRODUCTIONSALES": "HAKPRODUCTION", "HAKSEPARATORSALES": "HAKSEPARATOR"}
+_ALL_SPEC_TABLES = [
+    "HAKPRODUCTIONSALES", "HAKSEPARATORSALES", "HAKPRODUCTION", "HAKPRODUCTIONGENERAL",
+    "HAKPRODUCTIONOLIVE", "HAKPRODBLOWER", "HAKSCREWPRESS", "HAKSEPARATOR",
+]
+
+
+def compute_global_stats(cols: dict, batch_size: int) -> tuple[dict, dict, dict, dict, list]:
+    """PASS 1 (hafif/global, Gorev #37 - tam olcek sayfalama): mukerrer risk
+    grubu istatistiklerini (grup basina sayac + ornek malzeme numaralari) ve
+    MATGRP bazli baskin kategori/teknik-tablo bilgisini, TUM malzemeleri batch
+    batch ama SADECE gerekli KUCUK kolonlari (MATGRP/MATCLASS, referans dilin
+    (T) STEXT'inin ilk kelimesi, hangi teknik spec tablosunda kayitli oldugu)
+    okuyarak hesaplar.
+
+    compute_scores() (PASS 2) bu fonksiyonun sonuclarina ihtiyac duyar cunku
+    "bu malzemenin kac benzeri var" / "bu MATGRP'nin baskin kategorisi ne"
+    sorularinin cevabi TUM veri kumesine bakmayi gerektirir - sadece o an
+    islenen batch'e degil. Bu fonksiyon bellekte SADECE grup/MATGRP sayisi
+    kadar kucuk sayac/orneklem verisi tutar (tam aciklama metinlerini veya ek
+    sinyal tablolarini DEGIL), bu yuzden PASS 2'nin aksine TUM 5M+ malzeme
+    icin tek seferde bellekte tutulabilir buyuklukte kalir.
+
+    Doner: (dominant_category_by_matgrp, dominant_spec_table_by_matgrp,
+            group_counts, group_samples, batch_ranges)
+
+    batch_ranges: PASS 1 zaten TUM batch sinirlarini (lo, hi, count) sirayla
+    kesfetmek ZORUNDA (keyset sayfalama dogasi geregi SIRALI - bkz.
+    iter_material_batches DIKKAT notu). Bu listeyi PASS 2'ye de vererek,
+    PASS 2'nin AYNI kesif isini TEKRAR sirali yapmasina gerek kalmaz - onceden
+    bilinen (ve BIRBIRINDEN BAGIMSIZ) araliklari PARALEL islenebilir hale getirir."""
+    group_counts: Counter = Counter()
+    group_samples: dict[tuple, list[str]] = defaultdict(list)
+    category_counts_by_matgrp: dict[str, Counter] = defaultdict(Counter)
+    spec_table_counts_by_matgrp: dict[str, Counter] = defaultdict(Counter)
+    batch_ranges: list[tuple] = []
+
+    spec_tables_available = []
+    for table_name in _ALL_SPEC_TABLES:
+        try:
+            resolve_table(table_name)
+            spec_tables_available.append(table_name)
+        except ValueError:
+            pass  # mock/kucuk ortamda bu tablolar hic olmayabilir - beklenen durum
+
+    batch_no = 0
+    for lo, hi, count in iter_material_batches(batch_size):
+        batch_no += 1
+        material_range = (lo, hi)
+
+        basic_where, basic_params = _build_where_clause("IASMATBASIC", material_range=material_range)
+        basic_select = ["MATERIAL"] + [c for c in (cols["matgrp"], cols["matclass"]) if c]
+        basic_rows = fetch_all(
+            f"SELECT {', '.join(basic_select)} FROM {resolve_table('IASMATBASIC')}{basic_where}", basic_params
+        )
+        matgrp_by_material: dict[str, str | None] = {}
+        matclass_by_material: dict[str, str | None] = {}
+        for r in basic_rows:
+            m = _clean_material(r["MATERIAL"])
+            matgrp_by_material[m] = r.get(cols["matgrp"]) if cols["matgrp"] else None
+            matclass_by_material[m] = r.get(cols["matclass"]) if cols["matclass"] else None
+
+        # MATSTAT filtresi - bkz. fetch_all_data'daki ayni not.
+        active_materials = _fetch_active_material_set(cols, material_range=material_range)
+        if active_materials is not None:
+            for material in list(matgrp_by_material.keys()):
+                if material not in active_materials:
+                    del matgrp_by_material[material]
+                    matclass_by_material.pop(material, None)
+
+        ref_word_by_material: dict[str, str | None] = {}
+        if cols["langu"] and cols["stext"]:
+            x_where, x_params = _build_where_clause("IASMATX", material_range=material_range)
+            joiner = " AND" if x_where else " WHERE"
+            x_where = f"{x_where}{joiner} {cols['langu']} = :ref_langu"
+            x_params["ref_langu"] = REFERENCE_LANGUAGE
+            if cols.get("texttype"):
+                x_where = f"{x_where} AND {cols['texttype']} = :texttype"
+                x_params["texttype"] = "B"  # bkz. fetch_all_data'daki DEFAULT_TEXTTYPE notu
+            x_rows = fetch_all(
+                f"SELECT MATERIAL, {cols['stext']} FROM {resolve_table('IASMATX')}{x_where}", x_params
+            )
+            for r in x_rows:
+                m = _clean_material(r["MATERIAL"])
+                ref_word_by_material[m] = _first_word(r.get(cols["stext"]))
+
+        spec_table_by_material_batch: dict[str, str] = {}
+        for table_name in spec_tables_available:
+            spec_where, spec_params = _build_where_clause(table_name, material_range=material_range)
+            rows = fetch_all(
+                f"SELECT DISTINCT MATERIAL FROM {resolve_table(table_name)}{spec_where}", spec_params
+            )
+            normalized = _SPEC_TABLE_NORMALIZE.get(table_name, table_name)
+            for r in rows:
+                m = _clean_material(r["MATERIAL"])
+                spec_table_by_material_batch.setdefault(m, normalized)
+
+        for m, matgrp in matgrp_by_material.items():
+            ref_word = ref_word_by_material.get(m)
+            if ref_word:
+                key = (matgrp, matclass_by_material.get(m), ref_word)
+                group_counts[key] += 1
+                if len(group_samples[key]) < 4:
+                    group_samples[key].append(m)
+                term_category = TERM_CATEGORIES.get(ref_word)
+                if term_category and matgrp:
+                    category_counts_by_matgrp[matgrp][term_category] += 1
+            spec_table = spec_table_by_material_batch.get(m)
+            if spec_table and matgrp:
+                spec_table_counts_by_matgrp[matgrp][spec_table] += 1
+
+        batch_ranges.append((lo, hi, count))
+        print(f"   [pass 1/2] batch {batch_no}: {count} malzeme tarandi (son MATERIAL: {hi!r})")
+
+    dominant_category_by_matgrp = {
+        matgrp: counter.most_common(1)[0][0] for matgrp, counter in category_counts_by_matgrp.items() if counter
+    }
+    dominant_spec_table_by_matgrp = {
+        matgrp: counter.most_common(1)[0][0] for matgrp, counter in spec_table_counts_by_matgrp.items() if counter
+    }
+    return dominant_category_by_matgrp, dominant_spec_table_by_matgrp, dict(group_counts), dict(group_samples), batch_ranges
 
 
 def score_completeness(descs: dict) -> tuple[float, dict]:
@@ -638,6 +1051,47 @@ def score_translation(descs: dict) -> tuple[float, dict]:
         if present:
             score += TRANSLATION_PER_LANG_WEIGHT
     return float(score), presence
+
+
+ALL_TEXTTYPES = ["B", "P", "S", "M"]
+TEXTTYPE_LABELS = {"B": "Temel açıklama", "P": "Satınalma metni", "S": "Satış metni", "M": "MRP metni"}
+
+
+def score_completeness_all_texttypes(descs_by_texttype: dict) -> tuple[float, dict[str, dict]]:
+    """Kullanici karari (bkz. proje notlari): TEXTTYPE P/S/M/B'nin HEPSI
+    kullanilacak, HER BIRI icin AYRI 5-dil tamlik kontrolu yapilacak. Bir
+    malzemede GERCEKTEN var olan (en az 1 satiri olan) her TEXTTYPE icin
+    score_completeness() calistirilir, sonuclarin ORTALAMASI tek bir
+    completeness skoru olarak donulur (kullanicinin secimi - "4 texttype'in
+    ortalamasi"). Malzemede hic IASMATX satiri yoksa (0 texttype) 0.0 doner.
+
+    Doner: (ortalama_skor, {texttype: {dil_kodu: stext_var_mi}})."""
+    present = {tt: descs_by_texttype[tt] for tt in ALL_TEXTTYPES if descs_by_texttype.get(tt)}
+    if not present:
+        return 0.0, {}
+    per_texttype_flags: dict[str, dict] = {}
+    total = 0.0
+    for tt, descs in present.items():
+        score, flags = score_completeness(descs)
+        per_texttype_flags[tt] = flags
+        total += score
+    return total / len(present), per_texttype_flags
+
+
+def score_translation_all_texttypes(descs_by_texttype: dict) -> tuple[float, dict[str, dict]]:
+    """score_completeness_all_texttypes ile ayni desen, score_translation()
+    icin - bkz. o fonksiyonun ONEMLI SINIRLAMA notu (kapsam olculur, dogruluk
+    degil). Doner: (ortalama_skor, {texttype: {dil_kodu: stext_var_mi}})."""
+    present = {tt: descs_by_texttype[tt] for tt in ALL_TEXTTYPES if descs_by_texttype.get(tt)}
+    if not present:
+        return 0.0, {}
+    per_texttype_presence: dict[str, dict] = {}
+    total = 0.0
+    for tt, descs in present.items():
+        score, presence = score_translation(descs)
+        per_texttype_presence[tt] = presence
+        total += score
+    return total / len(present), per_texttype_presence
 
 
 def duplicate_risk_label(match_count: int) -> str:
@@ -702,6 +1156,48 @@ def compute_dominant_spec_tables(
     return {matgrp: counter.most_common(1)[0][0] for matgrp, counter in table_counts.items() if counter}
 
 
+def compute_group_stats_from_memory(
+    materials: list[str],
+    basic_by_material: dict,
+    descriptions_by_material: dict,
+    spec_table_by_material: dict,
+    cols: dict,
+) -> tuple[dict, dict, dict, dict]:
+    """--limit ile KUCUK bir orneklem test edilirken (tum veri zaten tek seferde
+    bellekte) compute_global_stats() (PASS 1, tam olcek/batch yolu) ile AYNI
+    ciktiyi (dominant_category_by_matgrp, dominant_spec_table_by_matgrp,
+    group_counts, group_samples) uretir - ama Oracle'a AYRICA gitmeden,
+    halihazirda fetch_all_data/fetch_extra_signals ile okunmus veriden
+    hesaplar. compute_scores() (PASS 2) her iki yoldan da AYNI sekilde
+    beslenir - --limit testinin gercek/batch calistirmayla ayni mantigi
+    dogruladigindan emin olmak icin."""
+    material_ref_word: dict[str, str | None] = {}
+    group_counts: Counter = Counter()
+    group_samples: dict[tuple, list[str]] = defaultdict(list)
+    for material in materials:
+        ref = descriptions_by_material.get(material, {}).get(REFERENCE_LANGUAGE)
+        ref_word = _first_word(ref.get("stext")) if ref else None
+        material_ref_word[material] = ref_word
+        if ref_word:
+            basic_row = basic_by_material.get(material, {})
+            key = (
+                basic_row.get(cols["matgrp"]) if cols["matgrp"] else None,
+                basic_row.get(cols["matclass"]) if cols["matclass"] else None,
+                ref_word,
+            )
+            group_counts[key] += 1
+            if len(group_samples[key]) < 4:
+                group_samples[key].append(material)
+
+    dominant_category_by_matgrp = compute_dominant_categories(
+        materials, basic_by_material, material_ref_word, cols["matgrp"]
+    )
+    dominant_spec_table_by_matgrp = compute_dominant_spec_tables(
+        materials, basic_by_material, spec_table_by_material, cols["matgrp"]
+    )
+    return dominant_category_by_matgrp, dominant_spec_table_by_matgrp, dict(group_counts), dict(group_samples)
+
+
 def score_classification(term_category: str | None, dominant_category: str | None) -> tuple[float, bool]:
     """Malzemenin kendi terim kategorisi, MATGRP'sinin baskin kategorisiyle uyusuyor mu?
     Uyusuyorsa 100, uyusmuyorsa 30 (kasitli uyumsuzluk sinyali). Ikisinden biri
@@ -741,33 +1237,25 @@ def compute_scores(
     descriptions_by_material: dict,
     unit_by_material: dict,
     cols: dict,
+    dominant_category_by_matgrp: dict,
+    dominant_spec_table_by_matgrp: dict,
+    group_counts: dict,
+    group_samples: dict,
     extra_signals: dict | None = None,
+    descriptions_by_texttype_material: dict | None = None,
 ) -> tuple[list[dict], Counter]:
+    """dominant_category_by_matgrp/dominant_spec_table_by_matgrp/group_counts/
+    group_samples ARTIK burada DEGIL, disaridan gelir (Gorev #37 - tam olcek
+    sayfalama): mukerrer risk / siniflandirma TUM veri kumesine bakmayi
+    gerektiren GLOBAL bir hesap oldugu icin, 5M+ malzemeyi batch batch
+    islerken her batch'in SADECE kendi malzemelerine bakarak bu sorulari
+    doğru cevaplamasi mumkun degildir. Cagiran taraf ya compute_global_stats()
+    (tam/batch calistirma) ya da compute_group_stats_from_memory() (--limit
+    test calistirmasi) ile bu dort degeri ONCEDEN hesaplayip buraya verir -
+    bkz. main()."""
     extra_signals = extra_signals or {}
-    # Mukerrer risk gruplamasi: (MATGRP, MATCLASS, referans dil ilk kelimesi) ayni olan malzemeler.
-    group_members: dict[tuple, list[str]] = defaultdict(list)
-    material_ref_word: dict[str, str | None] = {}
-    for material in materials:
-        ref = descriptions_by_material.get(material, {}).get(REFERENCE_LANGUAGE)
-        ref_word = _first_word(ref.get("stext")) if ref else None
-        material_ref_word[material] = ref_word
-        if ref_word:
-            basic_row = basic_by_material.get(material, {})
-            key = (
-                basic_row.get(cols["matgrp"]) if cols["matgrp"] else None,
-                basic_row.get(cols["matclass"]) if cols["matclass"] else None,
-                ref_word,
-            )
-            group_members[key].append(material)
-
-    dominant_category_by_matgrp = compute_dominant_categories(
-        materials, basic_by_material, material_ref_word, cols["matgrp"]
-    )
-
+    descriptions_by_texttype_material = descriptions_by_texttype_material or {}
     spec_table_by_material = extra_signals.get("spec_table_by_material") or {}
-    dominant_spec_table_by_matgrp = compute_dominant_spec_tables(
-        materials, basic_by_material, spec_table_by_material, cols["matgrp"]
-    )
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     results = []
@@ -776,11 +1264,13 @@ def compute_scores(
     for material in materials:
         basic_row = basic_by_material.get(material, {})
         descs = descriptions_by_material.get(material, {})
+        descs_by_texttype = descriptions_by_texttype_material.get(material, {})
 
-        completeness, comp_flags = score_completeness(descs)
-        translation, translation_presence = score_translation(descs)
+        completeness, comp_flags_by_texttype = score_completeness_all_texttypes(descs_by_texttype)
+        translation, translation_presence_by_texttype = score_translation_all_texttypes(descs_by_texttype)
 
-        ref_word_for_group = material_ref_word[material]
+        ref = descs.get(REFERENCE_LANGUAGE)
+        ref_word_for_group = _first_word(ref.get("stext")) if ref else None
         similar_materials: list[str] = []
         if ref_word_for_group:
             key = (
@@ -788,8 +1278,8 @@ def compute_scores(
                 basic_row.get(cols["matclass"]) if cols["matclass"] else None,
                 ref_word_for_group,
             )
-            match_count = len(group_members[key]) - 1
-            similar_materials = [m for m in group_members[key] if m != material][:3]
+            match_count = group_counts.get(key, 1) - 1
+            similar_materials = [m for m in group_samples.get(key, []) if m != material][:3]
         else:
             match_count = 0
         dup_label = duplicate_risk_label(match_count)
@@ -812,12 +1302,14 @@ def compute_scores(
         )
 
         issues: list[str] = []
-        for lang in LANGUAGES:
-            if not comp_flags[lang]:
-                label = LANGUAGE_LABELS[lang]
-                issue_text = f"{label} açıklaması eksik"
-                issues.append(issue_text)
-                issue_type_counter[issue_text] += 1
+        for tt, flags in comp_flags_by_texttype.items():
+            tt_label = TEXTTYPE_LABELS.get(tt, tt)
+            for lang in LANGUAGES:
+                if not flags[lang]:
+                    label = LANGUAGE_LABELS[lang]
+                    issue_text = f"{tt_label} - {label} açıklaması eksik"
+                    issues.append(issue_text)
+                    issue_type_counter[issue_text] += 1
         if dup_label != "Dusuk":
             issues.append(f"Olası mükerrer kayıt riski: {dup_label} ({match_count} benzer malzeme)")
             issue_type_counter["Olası mükerrer kayıt riski"] += 1
@@ -957,12 +1449,26 @@ def compute_scores(
             "classification": classification,
             "unit_consistency": unit_score,
             "overall": overall,
-            "flagged_issues": "; ".join(issues) if issues else None,
+            # DIKKAT (gercek veride gozlemlendi): flagged_issues birden fazla
+            # tespiti "; " ile BIRLESTIRIP, webapp.py bunu geri ";" ile
+            # AYIRIYOR. Malzeme numaralarindan biri (orn. benzer malzeme
+            # onerisi icin similar_materials'tan gelen) tesadufen bir ";"
+            # ICERIYORSA (Canias'ta gozlemlenen nadir ama gercek bir durum),
+            # bu ayirma islemini SESSIZCE BOZAR - tek bir tespit yanlislikla
+            # ikiye bolunur. Her tek tespit metnindeki ";" karakteri, saklama
+            # ayracıyla CAKISMAMASI icin "," ile degistirilir.
+            "flagged_issues": "; ".join(issue.replace(";", ",") for issue in issues) if issues else None,
             "analyzed_at": now,
             # STEXT/LTEXT (5 dil) burada yerel dosyaya kaydedilir ki webapp.py
             # malzeme detay sayfasinda Oracle'a (IASMATX - milyonlarca satir
             # olabilir) canli sorgu atmasin, hep zaten islenmis bu veriyi okusun.
             "descriptions": descs,
+            # YENI: TEXTTYPE'a gore ayrilmis TAM veri (P/S/M/B hepsi) -
+            # webapp.py'nin malzeme detay sayfasinda her TEXTTYPE icin ayri
+            # "Tamamla" formu gosterebilmesi icin (kullanici karari - bkz.
+            # proje notlari). "descriptions" (yukarida, B-only) GERIYE DONUK
+            # UYUMLULUK icin AYRICA tutulmaya devam ediyor.
+            "descriptions_by_texttype": descs_by_texttype,
             # Ek sinyaller de ayni sebeple yerel dosyaya kaydedilir (bkz. extras_json).
             "extras": {
                 "has_picture": has_picture,
@@ -971,6 +1477,12 @@ def compute_scores(
                 "has_mrp_params": has_mrp_params,
                 "has_barcode": has_barcode,
                 "official_alternates": official_alternates,
+                # Algoritmik mukerrer adaylari (group_members eslesmesi) -
+                # onceden sadece 'issues' icindeki serbest metne gomuluydu,
+                # webapp'in bir "resmi alternatif olarak kaydet" butonu
+                # gosterebilmesi icin YAPILANDIRILMIS liste olarak da eklendi
+                # (bkz. app/field_writeback.py add_alternate_material).
+                "similar_materials": similar_materials,
                 "last_revision": last_revision,
                 "forecast": forecast,
                 "has_fms": has_fms,
@@ -1013,7 +1525,8 @@ def ensure_local_store() -> None:
                 created_at TEXT,
                 analyzed_at TEXT,
                 descriptions_json TEXT,
-                extras_json TEXT
+                extras_json TEXT,
+                descriptions_by_texttype_json TEXT
             )
         """)
         conn.commit()
@@ -1022,16 +1535,29 @@ def ensure_local_store() -> None:
 
 
 def write_local_results(results: list[dict]) -> int:
+    """NOT: duz INSERT yerine INSERT OR REPLACE kullanilir - gercek 5M+
+    ortaminda canli gozlemlenen bir durum: ayni "temiz" MATERIAL degeri
+    (bkz. _clean_material), IASMATBASIC'te FARKLI ham/bosluk-doldurmali
+    temsillerle (orn. '9100.1.234' vs '  9100.1.234') birden fazla satirda
+    bulunabiliyor - bu satirlar FARKLI batch'lere dusebiliyor (keyset
+    sayfalama ham MATERIAL degerine gore siraladigi icin), ikisi de ayri
+    ayri skorlanip yaziliyor ve duz INSERT ile ikincisi PRIMARY KEY
+    ihlaliyle CRASH ediyordu. INSERT OR REPLACE ile ikinci yazim, ayni
+    malzemenin skorunu GUNCELLER (veri kaybi degil, hangi temsilin
+    "kazandigi" belirsiz ama ayni malzeme oldugu icin skor pratikte ayni/
+    cok yakin olmali) - butunluk kontrolu (main() sonunda) yine de bu
+    coklanmayi (total_materials > gercek SQLite satir sayisi) yakalayabilir,
+    tam sessiz gecmez."""
     conn = sqlite3.connect(QUALITY_DB_PATH)
     try:
         cursor = conn.cursor()
         cursor.executemany(
             """
-            INSERT INTO mat_quality_scores
+            INSERT OR REPLACE INTO mat_quality_scores
                 (material, matgrp, completeness, translation, duplicate_risk,
                  classification, unit_consistency, overall, flagged_issues, created_at,
-                 analyzed_at, descriptions_json, extras_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 analyzed_at, descriptions_json, extras_json, descriptions_by_texttype_json)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             [
                 (
@@ -1048,6 +1574,7 @@ def write_local_results(results: list[dict]) -> int:
                     str(r["analyzed_at"]),
                     json.dumps(r.get("descriptions") or {}, ensure_ascii=False, default=str),
                     json.dumps(r.get("extras") or {}, ensure_ascii=False, default=str),
+                    json.dumps(r.get("descriptions_by_texttype") or {}, ensure_ascii=False, default=str),
                 )
                 for r in results
             ],
@@ -1089,6 +1616,47 @@ def build_summary(results: list[dict], issue_type_counter: Counter) -> dict:
     }
 
 
+class SummaryAccumulator:
+    """build_summary()'nin BATCH'li karsiligi (Gorev #37): tam/buyuk olcek
+    calistirmada TUM sonuclari (5M+ satir) bellekte tutup en sonda ozetlemek
+    yerine, her batch yerel dosyaya yazildiktan hemen sonra sadece TOPLAM
+    (sum/count/Counter) bilgisini gunceller - boylece ozet raporu icin de
+    ayrica tum sonuclarin bellekte durmasi gerekmez."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.sums = {"completeness": 0.0, "translation": 0.0, "classification": 0.0, "unit_consistency": 0.0, "overall": 0.0}
+        self.manual_review_count = 0
+        self.dup_risk_counts: Counter = Counter()
+        self.issue_type_counter: Counter = Counter()
+
+    def add_batch(self, results: list[dict], issue_type_counter: Counter) -> None:
+        for r in results:
+            self.count += 1
+            for key in self.sums:
+                self.sums[key] += r[key]
+            if r["overall"] < MANUAL_REVIEW_THRESHOLD:
+                self.manual_review_count += 1
+            self.dup_risk_counts[r["duplicate_risk"]] += 1
+        self.issue_type_counter.update(issue_type_counter)
+
+    def build_summary(self) -> dict:
+        def avg(key: str) -> float:
+            return round(self.sums[key] / self.count, 2) if self.count else 0.0
+
+        return {
+            "generated_at": datetime.now(timezone.utc).isoformat(),
+            "total_materials": self.count,
+            "average_scores": {key: avg(key) for key in self.sums},
+            "manual_review_threshold": MANUAL_REVIEW_THRESHOLD,
+            "manual_review_required_count": self.manual_review_count,
+            "duplicate_risk_distribution": dict(self.dup_risk_counts),
+            "top_5_issue_types": [
+                {"issue": issue, "count": count} for issue, count in self.issue_type_counter.most_common(5)
+            ],
+        }
+
+
 def main() -> None:
     # Not: Bu script Oracle'a HICBIR SEY YAZMAZ - IASMATBASIC/IASMATX/IASMATMOP/
     # IASMATUNITS sadece SELECT ile okunur, bu yuzden READ_ONLY=true iken de calisir.
@@ -1110,38 +1678,142 @@ def main() -> None:
     print("1/4 Tablo semasi okunuyor ve kolon eslemesi cozuluyor...")
     cols = resolve_columns()
     print(f"   IASMATBASIC: MATGRP={cols['matgrp']}, MATCLASS={cols['matclass']}, SKUNIT={cols['skunit']}")
-    print(f"   IASMATX: LANGU={cols['langu']}, STEXT={cols['stext']}, LTEXT={cols['ltext']}")
+    print(
+        f"   IASMATX: LANGU={cols['langu']}, STEXT={cols['stext']}, LTEXT={cols['ltext']}"
+        + (f", TEXTTYPE={cols['texttype']} (P/S/M/B hepsi okunuyor, IT onayli)" if cols.get("texttype") else "")
+    )
     print(f"   IASMATMOP: MRPPROCESS={cols['mrpprocess']}, PLANNER={cols['planner']}")
     print(f"   IASMATUNITS: BASEUNIT={cols['baseunit']}\n")
 
-    materials_sample = fetch_material_sample(limit) if limit else None
+    # Gorev #37: --limit verilirse (hizli test) ESKI/tek-seferlik yol degismeden
+    # kullanilir - kucuk orneklemde zaten bellek/performans sorunu yok. --limit
+    # verilmezse (GERCEK/tam calistirma - ARGE'nin kullanacagi senaryo) BATCH_SIZE
+    # buyuklugunde parcalar halinde, iki gecisli (once hafif global istatistik,
+    # sonra tam skor) bir hatta islenir - bkz. compute_global_stats/
+    # iter_material_batches docstring'leri.
+    BATCH_SIZE = 30000
 
-    print("2/5 Malzeme verisi okunuyor (IASMATBASIC, IASMATX, IASMATMOP, IASMATUNITS)...")
-    basic_by_material, descriptions_by_material, mrp_by_material, unit_by_material = fetch_all_data(cols, materials_sample)
-    materials = list(basic_by_material.keys())
-    print(f"   {len(materials)} malzeme okundu.\n")
+    if limit:
+        materials_sample = fetch_material_sample(limit, cols)
 
-    print("3/5 Ek sinyaller okunuyor (HAKMATALTER, IASMATPICTURE, IASMATVENDORS, IASMATSTOCK, IASMATMRPSTO, IASMATCODES, HAKBAST03REVISIONS, IASFORECASTPROPOSAL, IASMATFMS, IASMATACCSTDPRICE/IASMATVARPRICE)...")
-    print("   Not: bu tablolar mock Oracle XE ortaminda yoktur - orada bu adim tamami atlanarak devam eder.")
-    extra_signals = fetch_extra_signals(materials_sample)
-    check_hakmatxlang_languages()
-    print()
+        print("2/5 Malzeme verisi okunuyor (IASMATBASIC, IASMATX, IASMATMOP, IASMATUNITS)...")
+        basic_by_material, descriptions_by_material, mrp_by_material, unit_by_material, descriptions_by_texttype_material = fetch_all_data(cols, materials_sample)
+        materials = list(basic_by_material.keys())
+        print(f"   {len(materials)} malzeme okundu.\n")
 
-    print("4/5 Kalite skorlari hesaplaniyor (deterministik, AI cagrisi yok)...")
-    results, issue_type_counter = compute_scores(
-        materials, basic_by_material, descriptions_by_material, unit_by_material, cols, extra_signals
-    )
-    print(f"   {len(results)} malzeme icin skor hesaplandi.\n")
+        print("3/5 Ek sinyaller okunuyor (HAKMATALTER, IASMATPICTURE, IASMATVENDORS, IASMATSTOCK, IASMATMRPSTO, IASMATCODES, HAKBAST03REVISIONS, IASFORECASTPROPOSAL, IASMATFMS, IASMATACCSTDPRICE/IASMATVARPRICE)...")
+        print("   Not: bu tablolar mock Oracle XE ortaminda yoktur - orada bu adim tamami atlanarak devam eder.")
+        extra_signals = fetch_extra_signals(materials_sample)
+        check_hakmatxlang_languages()
+        print()
 
-    print(f"5/5 Yerel dosyaya yaziliyor ({QUALITY_DB_PATH})...")
-    ensure_local_store()
-    inserted = write_local_results(results)
-    print(f"   {inserted} satir yazildi.\n")
+        print("4/5 Kalite skorlari hesaplaniyor (deterministik, AI cagrisi yok)...")
+        spec_table_by_material = extra_signals.get("spec_table_by_material") or {}
+        dominant_category_by_matgrp, dominant_spec_table_by_matgrp, group_counts, group_samples = (
+            compute_group_stats_from_memory(materials, basic_by_material, descriptions_by_material, spec_table_by_material, cols)
+        )
+        results, issue_type_counter = compute_scores(
+            materials, basic_by_material, descriptions_by_material, unit_by_material, cols,
+            dominant_category_by_matgrp, dominant_spec_table_by_matgrp, group_counts, group_samples,
+            extra_signals, descriptions_by_texttype_material,
+        )
+        print(f"   {len(results)} malzeme icin skor hesaplandi.\n")
 
-    summary = build_summary(results, issue_type_counter)
+        print(f"5/5 Yerel dosyaya yaziliyor ({QUALITY_DB_PATH})...")
+        ensure_local_store()
+        inserted = write_local_results(results)
+        print(f"   {inserted} satir yazildi.\n")
+
+        summary = build_summary(results, issue_type_counter)
+    else:
+        print(f"Not: TAM calistirma - {BATCH_SIZE} malzemelik parcalar halinde, iki gecisli (once global istatistik, sonra skor) islenecek.\n")
+
+        print("2/5 PASS 1: mukerrer risk / siniflandirma icin global istatistikler hesaplaniyor (hafif, TUM malzemeler batch batch taranir)...")
+        dominant_category_by_matgrp, dominant_spec_table_by_matgrp, group_counts, group_samples, batch_ranges = compute_global_stats(cols, BATCH_SIZE)
+        print(f"   {len(group_counts)} grup, {len(dominant_category_by_matgrp)} MATGRP icin baskin kategori hesaplandi.\n")
+
+        check_hakmatxlang_languages()
+        print()
+
+        # PASS 2_WORKERS: batch_ranges PASS 1'den ONCEDEN biliniyor ve
+        # BIRBIRINDEN BAGIMSIZ (her biri kendi material_range'ine gore
+        # filtreli, ayri bir Oracle sorgu seti) - bu yuzden 2 batch AYNI ANDA
+        # (ayri thread'lerde) fetch+skor hesaplayabilir. SQLite'a YAZMA
+        # (write_local_results) ve accumulator.add_batch() ise SADECE ANA
+        # THREAD'de, sonuclar geldikce SIRAYLA yapilir (SQLite'in tek-yazarli
+        # dogasina ve accumulator'un thread-safe OLMAMASINA uygun). 2 secildi
+        # (daha fazla degil): connection pool max=16, her batch kendi icinde
+        # zaten fetch_extra_signals ile max_workers=8 kullaniyor - 2 batch x 8
+        # = 16, pool limitiyle tam eslesiyor, fazlasi kuyruklamaya/gecikmeye
+        # yol acar, kazanc saglamaz.
+        PASS2_WORKERS = 2
+
+        def _process_batch(material_range: tuple) -> tuple[list[dict], Counter]:
+            basic_by_material, descriptions_by_material, mrp_by_material, unit_by_material, descriptions_by_texttype_material = fetch_all_data(
+                cols, material_range=material_range
+            )
+            materials = list(basic_by_material.keys())
+            extra_signals = fetch_extra_signals(material_range=material_range)
+            return compute_scores(
+                materials, basic_by_material, descriptions_by_material, unit_by_material, cols,
+                dominant_category_by_matgrp, dominant_spec_table_by_matgrp, group_counts, group_samples,
+                extra_signals, descriptions_by_texttype_material,
+            )
+
+        print("3/5 PASS 2: her parca icin tam veri okunuyor, skorlanip yerel dosyaya aninda yaziliyor...")
+        ensure_local_store()
+        accumulator = SummaryAccumulator()
+        total_materials = 0
+        with ThreadPoolExecutor(max_workers=PASS2_WORKERS) as pass2_executor:
+            future_to_range = {
+                pass2_executor.submit(_process_batch, (lo, hi)): (lo, hi, count)
+                for lo, hi, count in batch_ranges
+            }
+            for batch_no, future in enumerate(as_completed(future_to_range), start=1):
+                lo, hi, count = future_to_range[future]
+                results, issue_type_counter = future.result()
+                write_local_results(results)
+                accumulator.add_batch(results, issue_type_counter)
+                total_materials += len(results)
+                print(f"   [pass 2/2] batch {batch_no}/{len(batch_ranges)}: {len(results)} malzeme skorlandi ve yazildi (toplam: {total_materials}, son MATERIAL: {hi!r})")
+
+        print(f"\n   Toplam {total_materials} malzeme icin skor hesaplandi ve yazildi.\n")
+        summary = accumulator.build_summary()
+
+        # BUTUNLUK KONTROLU (Gorev #37): islenen malzeme sayisi GERCEK "aktif
+        # malzeme" sayisi ile ayni mi? Degilse (orn. batch sinirlarindaki
+        # MATERIAL bosluk/genislik tutarsizligi - bkz. iter_material_batches
+        # DIKKAT notu - VEYA calisma sirasinda canli veride degisiklik olmasi)
+        # bir uyari basilir, sessizce veri kaybi/tekrar olmaz. MATSTAT filtresi
+        # aktifse (cols['matstat'] mevcutsa) karsilastirma da AYNI MATSTAT='A'
+        # tanimini kullanir - aksi halde filtrelenmemis 163K ile filtrelenmis
+        # ~107K karsilastirilip HER ZAMAN sahte bir uyari basardi.
+        if cols.get("matstat"):
+            real_count = len(_fetch_active_material_set(cols) or set())
+        else:
+            count_where, count_params = _build_where_clause("IASMATBASIC")
+            real_count_rows = fetch_all(f"SELECT COUNT(*) AS CNT FROM {resolve_table('IASMATBASIC')}{count_where}", count_params)
+            real_count = real_count_rows[0]["CNT"] if real_count_rows else None
+        if real_count is not None and real_count != total_materials:
+            print(
+                f"   [UYARI] IASMATBASIC'te {real_count} malzeme var ama {total_materials} tanesi islendi - "
+                "batch sinirlarinda malzeme atlanmis/tekrar islenmis olabilir, incelenmeli."
+            )
+        else:
+            print(f"   [dogrulama] Islenen malzeme sayisi ({total_materials}) IASMATBASIC COUNT(*) ile eslesiyor.")
+
+        materials_sample = None  # compute_portfolio_insights icin - tam calistirmada hala filtresiz/toplu (bkz. asagidaki NOT)
+
     with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2, default=str)
 
+    # NOT (Gorev #37 kapsami disi birakildi, bilinen bir sonraki adim): asagidaki
+    # Portfoy Icgorusu (Gorev 27) HALA filtresiz/toplu okuyor - HAK* teknik spec
+    # tablolarindan sadece IS<ALAN> bayrak kolonlarini okudugu icin (STEXT/LTEXT
+    # gibi buyuk metin alanlari yok) IASMATBASIC/IASMATX kadar riskli degil, ama
+    # tam olcekte hala batch'lenmemis durumda - ilk tam calistirmada bu adimin
+    # suresi/bellek kullanimi gozlemlenmeli, gerekirse ayni batch mekanizmasina
+    # (iter_material_batches) tasinmalidir.
     print("\nPortfoy genelinde nadir konfigurasyon secenekleri hesaplaniyor (Gorev 27)...")
     portfolio_insights = compute_portfolio_insights(materials_sample)
     with open(PORTFOLIO_INSIGHTS_PATH, "w", encoding="utf-8") as f:

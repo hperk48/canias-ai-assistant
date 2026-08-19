@@ -150,6 +150,22 @@ def build_translation_suggestion_prompt(
     )
 
 
+def build_single_translation_draft_prompt(material_no: str, reference_text: str, target_lang_label: str) -> str:
+    """build_translation_suggestion_prompt ile ayni is (TR referanstan taslak
+    ceviri), ama TEK bir dil icin ve etiket/format on eki OLMADAN duz metin
+    doner - maker-checker yazma akisinda (bkz. app/translation_writeback.py)
+    dogrudan duzenlenebilir bir metin kutusuna konulacagi icin, ayristirma
+    gerektirmeyen SADE bir cikti gerekiyor."""
+    return (
+        "Sen bir ERP master data çeviri asistanısın. Aşağıdaki Türkçe KISA malzeme "
+        f"açıklaması için {target_lang_label} dilinde, teknik/endüstriyel "
+        "terminolojiye uygun TASLAK bir çeviri öner. SADECE çeviriyi yaz, başka "
+        "hiçbir şey ekleme (tırnak işareti, açıklama, başlık yok).\n\n"
+        f"Malzeme: {material_no}\n"
+        f"Türkçe açıklama: {reference_text}"
+    )
+
+
 def build_semantic_duplicate_prompt(
     material_no: str, own_text: str, peers: list[tuple[str, str]], lang: str = "tr"
 ) -> str:

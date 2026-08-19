@@ -27,6 +27,14 @@ class Settings(BaseSettings):
     # verisiyle calisirken bilerek/onayla True yapilmalidir.
     allow_live_ai: bool = False
 
+    # Maker-checker (insan-in-the-loop) AI ceviri onay/yazma akisinin AYRI
+    # guvenlik kapisi: IASMATX'e gercekten INSERT/UPDATE yapabilmek icin
+    # read_only=False YETMEZ, bu bayrak da ayrica True olmalidir - iki
+    # bagimsiz "evet" gerekir. AI (maker) hicbir zaman otonom yazmaz; kullanici
+    # (checker) taslagi gozden gecirip onaylamadan bu kapidan gecilemez.
+    # Varsayilan KAPALI - sadece bilerek/onayla acilmalidir.
+    allow_write_back: bool = False
+
     @property
     def oracle_dsn(self) -> str:
         return f"{self.oracle_host}:{self.oracle_port}/{self.oracle_service_name}"
