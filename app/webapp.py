@@ -2573,6 +2573,25 @@ ISSUE_TREE_TEMPLATE = ("""
       {% endif %}
     </div>
   </div>
+  <script>
+    // DIKKAT (canli testte gozlemlendi): .issue-detail:target > div { display:
+    // block !important; } CSS kurali <details> icin YETERLI DEGIL - kapali bir
+    // <details>'in ic icerigi tarayicinin kendi (author CSS'in ustune gecen)
+    // dahili render mekanizmasiyla gizleniyor, cocuk elemanin display'i
+    // zorlansa bile gorunmuyor. <details>'i gercekten acmanin TEK guvenilir
+    // yolu 'open' ozniteligini JS ile eklemek.
+    function openTargetDetails() {
+      var id = location.hash.slice(1);
+      if (!id) return;
+      var el = document.getElementById(id);
+      if (el && el.tagName === 'DETAILS') {
+        el.open = true;
+        el.scrollIntoView({block: 'start'});
+      }
+    }
+    window.addEventListener('hashchange', openTargetDetails);
+    openTargetDetails();
+  </script>
 </body>
 </html>
 """).replace("__STYLE__", BASE_HEAD)
