@@ -53,6 +53,16 @@ AUDIT_LOG_PATH = Path(__file__).resolve().parent / "reports" / "translation_writ
 ALL_TEXTTYPES = ["B", "P", "S", "M"]
 TEXTTYPE_PLANT = {"B": "*", "P": "01", "S": "01", "M": "01"}
 
+# CHANGEDBY icin sabit isaretleyici (kullaniciyla netlestirildi - dry-run testi
+# sirasinda INSERT'in CREATEDAT/CREATEDBY/CHANGEDAT/CHANGEDBY kolonlarini
+# referans (T) satirdan OLDUGU GIBI kopyaladigi, yani yeni eklenen bir dil
+# satirinin Oracle'da yillar once baska biri tarafindan olusturulmus gibi
+# gorunecegi fark edildi). CREATEDAT/CREATEDBY bilerek DEGISTIRILMEZ (satirin
+# ait oldugu malzeme kaydinin "koku" hala referans satir), ama CHANGEDAT/
+# CHANGEDBY bu yazmayi GERCEKTEN yansitmali - aksi halde denetim/izlenebilirlik
+# yanlis bir tarih/kisi gosterir.
+CHANGE_MARKER = "AI_ASSISTANT"
+
 
 def _log_audit(entry: dict) -> None:
     AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -124,12 +134,22 @@ def apply_translation(
     ltext_col = next((c["COLUMN_NAME"] for c in cols if c["COLUMN_NAME"].upper() == "LTEXT"), "LTEXT")
     texttype_col = next((c["COLUMN_NAME"] for c in cols if c["COLUMN_NAME"].upper() == "TEXTTYPE"), None)
     plant_col = next((c["COLUMN_NAME"] for c in cols if c["COLUMN_NAME"].upper() == "PLANT"), None)
+    changedat_col = next((c["COLUMN_NAME"] for c in cols if c["COLUMN_NAME"].upper() == "CHANGEDAT"), None)
+    changedby_col = next((c["COLUMN_NAME"] for c in cols if c["COLUMN_NAME"].upper() == "CHANGEDBY"), None)
+    now = datetime.now(timezone.utc).replace(tzinfo=None)
 
     existing = _find_rows(table, langu_col, texttype_col, plant_col, material, target_langu, texttype)
 
     if existing:
+        set_clauses = [f"{stext_col} = :stext", f"{ltext_col} = :ltext"]
         clauses = []
         params = {"stext": stext, "ltext": ltext, "material": material, "langu": target_langu}
+        if changedat_col:
+            set_clauses.append(f"{changedat_col} = :changedat")
+            params["changedat"] = now
+        if changedby_col:
+            set_clauses.append(f"{changedby_col} = :changedby")
+            params["changedby"] = CHANGE_MARKER
         if texttype_col:
             clauses.append(f"{texttype_col} = :texttype")
             params["texttype"] = texttype
@@ -137,16 +157,15 @@ def apply_translation(
             clauses.append(f"{plant_col} = :plant")
             params["plant"] = TEXTTYPE_PLANT.get(texttype, "01")
         extra = "".join(f" AND {c}" for c in clauses)
+        set_sql = ", ".join(set_clauses)
 
         rowcount = execute_write(
-            f"UPDATE {table} SET {stext_col} = :stext, {ltext_col} = :ltext "
-            f"WHERE MATERIAL = :material AND {langu_col} = :langu{extra}",
+            f"UPDATE {table} SET {set_sql} WHERE MATERIAL = :material AND {langu_col} = :langu{extra}",
             params,
         )
         if rowcount == 0:
             rowcount = execute_write(
-                f"UPDATE {table} SET {stext_col} = :stext, {ltext_col} = :ltext "
-                f"WHERE TRIM(MATERIAL) = :material AND {langu_col} = :langu{extra}",
+                f"UPDATE {table} SET {set_sql} WHERE TRIM(MATERIAL) = :material AND {langu_col} = :langu{extra}",
                 params,
             )
         action = "update"
@@ -166,6 +185,15 @@ def apply_translation(
             row[texttype_col] = texttype
         if plant_col:
             row[plant_col] = TEXTTYPE_PLANT.get(texttype, "01")
+        # CREATEDAT/CREATEDBY bilerek referanstan (T satiri) OLDUGU GIBI
+        # birakilir - ama CHANGEDAT/CHANGEDBY bu yazmayi yansitmali (bkz.
+        # CHANGE_MARKER docstring notu), aksi halde denetimde bu satir
+        # yillar once baska biri tarafindan olusturulmus/degistirilmis gibi
+        # gorunur.
+        if changedat_col:
+            row[changedat_col] = now
+        if changedby_col:
+            row[changedby_col] = CHANGE_MARKER
         col_names = list(row.keys())
         params = {f"c{i}": row[name] for i, name in enumerate(col_names)}
         placeholders = ", ".join(f":c{i}" for i in range(len(col_names)))

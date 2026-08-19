@@ -43,7 +43,7 @@ import sqlite3
 import sys
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.db import fetch_all, get_columns, resolve_table
@@ -281,6 +281,72 @@ def _fetch_active_material_set(
         params,
     )
     return {_clean_material(r["MATERIAL"]) for r in rows}
+
+
+# --------------------------------------------------------------------------
+# DELTA/ARTIMLI ISLEME (kullaniciyla tasarim netlestirildikten sonra eklendi):
+# Tam calistirma (~5 dk, 107K malzeme) her seferinde HER malzemeyi yeniden
+# okur/hesaplar - malzemelerin buyuk cogunlugu iki calistirma arasinda hic
+# degismedigi icin bu gereksiz. Asagidaki fonksiyonlar, ~12 ilgili tabloda
+# (hepsinde ayni adla, dogrulanmis) bulunan CHANGEDAT kolonunu kullanarak
+# "bu malzemeyle ilgili bir kayit en son NE ZAMAN degisti" sorusunu TEK bir
+# UNION ALL sorgusuyla cevaplar, sonucu her malzemenin yerel depoda saklanan
+# analyzed_at degeriyle karsilastirir. Sadece "yeni" veya "degismis" malzemeler
+# PASS 2'de yeniden islenir (bkz. main() --delta dali). PASS 1 (mukerrer/
+# siniflandirma icin global istatistikler) delta modunda da HER ZAMAN TAM
+# kapsamda calisir - kullaniciyla karar #4'te netlestirildigi gibi, "grup
+# komsusu" etkisini (degismeyen bir malzemenin mukerrer-risk durumunun,
+# degisen bir komsusu yuzunden bayatlamasi) BASIT tutmayi tercih ettik: PASS 1
+# istatistikleri her calistirmada guncellenir ama degismeyen malzemenin KENDI
+# skor satiri islenmedigi surece guncellenmez - kucuk bir gecikme riski kabul
+# edilmis oldu (nedeni: zincirleme/komsu-guncelleme karmasikligi, kazanilan
+# dogruluga gore orantisiz).
+# --------------------------------------------------------------------------
+_CHANGE_TRACKED_TABLES = [
+    "IASMATBASIC", "IASMATX", "IASMATMOP", "IASMATVENDORS", "IASMATSTOCK",
+    "IASMATCODES", "IASMATFMS", "IASMATACCSTDPRICE", "IASMATVARPRICE",
+    "HAKMATALTER", "IASMATMRPSTO", "HAKSUPPSTOCK",
+]
+
+
+def _fetch_changed_at_map(materials_filter: list[str] | None = None) -> dict[str, datetime]:
+    """Her malzeme icin, _CHANGE_TRACKED_TABLES'taki tablolarin HEPSINDE
+    gozlemlenen EN SON CHANGEDAT degerini doner. Bir tablo mock/kucuk ortamda
+    yoksa (resolve_table ValueError) veya CHANGEDAT kolonu yoksa o tablo
+    SESSIZCE atlanir (fetch_extra_signals ile ayni temkinli desen)."""
+    union_parts: list[str] = []
+    combined_params: dict = {}
+    for idx, table_name in enumerate(_CHANGE_TRACKED_TABLES):
+        try:
+            resolved_table = resolve_table(table_name)
+        except ValueError:
+            continue
+        if "CHANGEDAT" not in _table_columns_upper(table_name):
+            continue
+        where_clause, params = _build_where_clause(table_name, materials_filter)
+        suffixed_where = where_clause
+        suffixed_params = {}
+        for key, value in params.items():
+            new_key = f"{key}_{idx}"
+            suffixed_params[new_key] = value
+            suffixed_where = re.sub(rf":{re.escape(key)}\b", f":{new_key}", suffixed_where)
+        combined_params.update(suffixed_params)
+        union_parts.append(
+            f"SELECT MATERIAL, MAX(CHANGEDAT) AS CHANGEDAT FROM {resolved_table}{suffixed_where} GROUP BY MATERIAL"
+        )
+    if not union_parts:
+        return {}
+    rows = fetch_all(" UNION ALL ".join(union_parts), combined_params)
+    changed_at: dict[str, datetime] = {}
+    for r in rows:
+        at = r.get("CHANGEDAT")
+        if at is None:
+            continue
+        material = _clean_material(r["MATERIAL"])
+        existing = changed_at.get(material)
+        if existing is None or at > existing:
+            changed_at[material] = at
+    return changed_at
 
 
 def iter_material_batches(batch_size: int):
@@ -1503,16 +1569,23 @@ def compute_scores(
 # --------------------------------------------------------------------------
 
 def ensure_local_store() -> None:
-    """Yerel SQLite dosyasini bastan olusturur (varsa uzerine yazar) - bu dosya
-    sadece bu script tarafindan tekrar tekrar hesaplanan bir rapor cikisidir,
-    kaynak veri degildir. Gercek Oracle veritabanina hicbir sey yazilmaz."""
+    """Yerel SQLite tablosunu, YOKSA olusturur - bu dosya sadece bu script
+    tarafindan tekrar tekrar hesaplanan bir rapor cikisidir, kaynak veri
+    degildir. Gercek Oracle veritabanina hicbir sey yazilmaz.
+
+    ONEMLI (delta/artimli isleme icin degisti - eskiden HER cagrildiginda
+    DROP+CREATE yapardi, yani tabloyu her calistirmada bastan siliyordu):
+    artik CREATE TABLE IF NOT EXISTS kullanir, mevcut veriyi KORUR - cunku
+    delta modu, degismeyen malzemelerin BIR ONCEKI calistirmadan kalan
+    satirlarinin YERINDE durmasina dayanir. TAM (delta olmayan) calistirmalar
+    hala her seferinde sifirdan yazmak ISTER - bu istek artik _clear_local_store()
+    ile AYRI/ACIK bir adim olarak yapilir (bkz. main())."""
     REPORTS_DIR.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(QUALITY_DB_PATH)
     try:
         cursor = conn.cursor()
-        cursor.execute("DROP TABLE IF EXISTS mat_quality_scores")
         cursor.execute("""
-            CREATE TABLE mat_quality_scores (
+            CREATE TABLE IF NOT EXISTS mat_quality_scores (
                 material TEXT PRIMARY KEY,
                 matgrp TEXT,
                 completeness REAL,
@@ -1529,6 +1602,50 @@ def ensure_local_store() -> None:
                 descriptions_by_texttype_json TEXT
             )
         """)
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _clear_local_store() -> None:
+    """TAM (delta olmayan) calistirmalarin, eski DROP+CREATE davranisiyla
+    AYNI sonucu vermesi icin: tablodaki TUM satirlari siler (tablonun kendisi
+    kalir - ensure_local_store() zaten cagrilmis olmali)."""
+    conn = sqlite3.connect(QUALITY_DB_PATH)
+    try:
+        conn.execute("DELETE FROM mat_quality_scores")
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _read_stored_materials() -> dict[str, str]:
+    """Yerel depoda su an kayitli {material: analyzed_at} eslemesini doner
+    (delta modunun 'bu malzeme daha once ne zaman islenmisti' karsilastirmasi
+    icin). Tablo yoksa/bossa bos sozluk doner - cagiran taraf bunu 'ilk
+    calistirma, delta uygulanamaz' olarak yorumlamalidir (bkz. main())."""
+    if not QUALITY_DB_PATH.exists():
+        return {}
+    conn = sqlite3.connect(QUALITY_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        try:
+            cursor.execute("SELECT material, analyzed_at FROM mat_quality_scores")
+        except sqlite3.OperationalError:
+            return {}
+        return {row[0]: row[1] for row in cursor.fetchall()}
+    finally:
+        conn.close()
+
+
+def _delete_local_materials(materials: set[str]) -> None:
+    """Kapsam disi kalan (orn. MATSTAT artik 'A' degil) malzemelerin
+    satirlarini yerel depodan siler - delta modunda cagrilir."""
+    if not materials:
+        return
+    conn = sqlite3.connect(QUALITY_DB_PATH)
+    try:
+        conn.executemany("DELETE FROM mat_quality_scores WHERE material = ?", [(m,) for m in materials])
         conn.commit()
     finally:
         conn.close()
@@ -1657,17 +1774,105 @@ class SummaryAccumulator:
         }
 
 
+# webapp.py'deki _DYNAMIC_ISSUE_PATTERNS/_normalize_issue_detail ile AYNI
+# desen (bkz. o dosyadaki "Diğer Tespitler" olcek sorunu notu) - burada
+# BAGIMSIZ/kucuk bir kopyasi tutuluyor (webapp.py'yi import etmek Flask
+# uygulamasini/Oracle baglantisini da beraberinde getirir, gereksiz bir
+# baglilik olurdu). Delta modunda summary, TUM yerel depodan (bkz.
+# _build_summary_from_store) yeniden hesaplandigi icin bu normalizasyon
+# olmadan top_5_issue_types listesi malzeme-bazli dinamik metinlerle
+# (orn. "... 10004567 ile benzer görünüyor.") dolup tasardi.
+_SUMMARY_DYNAMIC_PATTERNS: list[tuple[re.Pattern, str]] = [
+    (re.compile(r"^Olası mükerrer kayıt riski: "), "Olası mükerrer kayıt riski"),
+    (re.compile(r"^Olası mükerrer kayıt: .+ ile benzer görünüyor\.$"), "Olası mükerrer kayıt (numara ile spesifik eşleşme)"),
+    (re.compile(r"^\d+ tedarikçi tanımlı ama hiçbiri minimum stok taahhüdü vermemiş"), "Tedarikçi minimum stok taahhüdü yok"),
+    (re.compile(r"^Teknik spesifikasyon sayfası %"), "Teknik spesifikasyon eksik"),
+    (re.compile(r"^Malzeme grubu için beklenen teknik tablo "), "MATGRP ile teknik tablo uyumsuz"),
+]
+
+
+def _normalize_issue_for_summary(issue: str) -> str:
+    for pattern, label in _SUMMARY_DYNAMIC_PATTERNS:
+        if pattern.search(issue):
+            return label
+    return issue
+
+
+def _build_summary_from_store() -> dict:
+    """DELTA modunda build_summary()/SummaryAccumulator'in YERINE gecer:
+    o ikisi SADECE o calistirmada islenen satirlari gorur, ama delta modunda
+    islenen satirlar TUM yerel deponun kucuk bir alt kumesidir - ozet
+    (ortalama skorlar, mukerrer dagilimi, en sik sorunlar) yine de DEPONUN
+    TAMAMINI yansitmalidir. Bu yuzden ozet burada, yazma islemi bittikten
+    sonra, yerel SQLite'in GUNCEL/TAM durumu okunarak yeniden hesaplanir."""
+    conn = sqlite3.connect(QUALITY_DB_PATH)
+    try:
+        cursor = conn.cursor()
+        cursor.execute(
+            "SELECT completeness, translation, classification, unit_consistency, overall, "
+            "duplicate_risk, flagged_issues FROM mat_quality_scores"
+        )
+        rows = cursor.fetchall()
+    finally:
+        conn.close()
+
+    count = len(rows)
+    sums = {"completeness": 0.0, "translation": 0.0, "classification": 0.0, "unit_consistency": 0.0, "overall": 0.0}
+    manual_review = 0
+    dup_risk_counts: Counter = Counter()
+    issue_type_counter: Counter = Counter()
+    for completeness, translation, classification, unit_consistency, overall, duplicate_risk, flagged_issues in rows:
+        sums["completeness"] += completeness or 0.0
+        sums["translation"] += translation or 0.0
+        sums["classification"] += classification or 0.0
+        sums["unit_consistency"] += unit_consistency or 0.0
+        sums["overall"] += overall or 0.0
+        if overall is not None and overall < MANUAL_REVIEW_THRESHOLD:
+            manual_review += 1
+        if duplicate_risk:
+            dup_risk_counts[duplicate_risk] += 1
+        if flagged_issues:
+            for issue in flagged_issues.split("; "):
+                issue_type_counter[_normalize_issue_for_summary(issue)] += 1
+
+    def avg(key: str) -> float:
+        return round(sums[key] / count, 2) if count else 0.0
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "total_materials": count,
+        "average_scores": {key: avg(key) for key in sums},
+        "manual_review_threshold": MANUAL_REVIEW_THRESHOLD,
+        "manual_review_required_count": manual_review,
+        "duplicate_risk_distribution": dict(dup_risk_counts),
+        "top_5_issue_types": [
+            {"issue": issue, "count": count} for issue, count in issue_type_counter.most_common(5)
+        ],
+    }
+
+
 def main() -> None:
     # Not: Bu script Oracle'a HICBIR SEY YAZMAZ - IASMATBASIC/IASMATX/IASMATMOP/
     # IASMATUNITS sadece SELECT ile okunur, bu yuzden READ_ONLY=true iken de calisir.
     # Sonuclar yerel bir SQLite dosyasina (QUALITY_DB_PATH) yazilir.
+    #
+    # --delta: DELTA/ARTIMLI calistirma (bkz. dosya basindaki DELTA/ARTIMLI
+    # ISLEME notu) - sadece yeni/degisen malzemeler yeniden hesaplanir, geri
+    # kalan yerel depoda OLDUGU GIBI kalir. Limit (--limit test yolu) ile
+    # BIRLIKTE kullanilamaz - test yolu her zaman TAM/delta-disi davranir
+    # (kullaniciyla netlestirilen tasarim karari).
+    args = [a for a in sys.argv[1:] if a != "--delta"]
+    delta_mode = "--delta" in sys.argv[1:]
     limit: int | None = None
-    if len(sys.argv) > 1:
+    if args:
         try:
-            limit = int(sys.argv[1])
+            limit = int(args[0])
         except ValueError:
-            print(f"HATA: gecersiz limit degeri: {sys.argv[1]!r} (sayi olmali, orn: python -m app.quality_analysis 200)")
+            print(f"HATA: gecersiz limit degeri: {args[0]!r} (sayi olmali, orn: python -m app.quality_analysis 200)")
             return
+    if delta_mode and limit:
+        print("HATA: --delta ve limit (--limit test yolu) birlikte kullanilamaz.")
+        return
 
     print("Not: sonuclar Oracle'a degil, yerel bir dosyaya yazilacak (app/reports/mat_quality_scores.db).\n")
     if limit:
@@ -1721,11 +1926,93 @@ def main() -> None:
 
         print(f"5/5 Yerel dosyaya yaziliyor ({QUALITY_DB_PATH})...")
         ensure_local_store()
+        _clear_local_store()
         inserted = write_local_results(results)
         print(f"   {inserted} satir yazildi.\n")
 
         summary = build_summary(results, issue_type_counter)
+        materials_sample_for_portfolio = materials_sample
+    elif delta_mode and _read_stored_materials():
+        print("Not: DELTA (artimli) calistirma - sadece yeni/degisen malzemeler yeniden hesaplanacak, geri kalani yerel depoda oldugu gibi kalir.\n")
+        ensure_local_store()
+        stored = _read_stored_materials()
+
+        print("2/5 PASS 1: mukerrer risk / siniflandirma icin global istatistikler hesaplaniyor (delta modunda da TAM kapsam taranir - dogruluk icin, bkz. Karar #1)...")
+        dominant_category_by_matgrp, dominant_spec_table_by_matgrp, group_counts, group_samples, _batch_ranges = compute_global_stats(cols, BATCH_SIZE)
+        print(f"   {len(group_counts)} grup, {len(dominant_category_by_matgrp)} MATGRP icin baskin kategori hesaplandi.\n")
+
+        check_hakmatxlang_languages()
+        print()
+
+        print("3/5 Degisen/yeni/kapsam-disi-kalan malzemeler tespit ediliyor (CHANGEDAT karsilastirmasi)...")
+        active_materials = _fetch_active_material_set(cols) or set()
+        changed_at_map = _fetch_changed_at_map()
+        removed_materials = set(stored.keys()) - active_materials
+        # Saat farki/es zamanlama payi: Oracle CHANGEDAT ile yerel analyzed_at
+        # (UTC, naive) TAM AYNI saat diliminde olmayabilir - kucuk bir tampon
+        # (5 dk) ile "degisikligi kacirma" riski azaltilir, kabul edilen
+        # kucuk maliyeti ise cok az sayida malzemenin GEREKSIZ yere de olsa
+        # yeniden islenmesidir (yanlis negatiften cok daha az sakincali).
+        CLOCK_SKEW_BUFFER = timedelta(minutes=5)
+        changed_materials: list[str] = []
+        for material in active_materials:
+            stored_at_str = stored.get(material)
+            if stored_at_str is None:
+                changed_materials.append(material)  # yeni malzeme
+                continue
+            latest = changed_at_map.get(material)
+            if latest is None:
+                continue  # degisiklik sinyali yok - mevcut skor korunur (Karar #4: basit yaklasim)
+            try:
+                stored_at = datetime.fromisoformat(stored_at_str.replace(" ", "T", 1))
+            except ValueError:
+                changed_materials.append(material)  # eski/parse edilemeyen kayit - guvenli taraf: yeniden isle
+                continue
+            if latest > stored_at - CLOCK_SKEW_BUFFER:
+                changed_materials.append(material)
+        print(
+            f"   Aktif kapsam: {len(active_materials)} malzeme. Yeni/degisen: {len(changed_materials)}. "
+            f"Kapsam disi kalan (silinecek): {len(removed_materials)}.\n"
+        )
+
+        if removed_materials:
+            _delete_local_materials(removed_materials)
+
+        print("4/5 Degisen malzemeler icin skor yeniden hesaplaniyor (kucuk gruplar halinde - Oracle IN-list siniri)...")
+        total_reprocessed = 0
+        CHUNK_SIZE = 900  # Oracle'in ~1000 elemanlik IN-list sinirinin altinda
+        for i in range(0, len(changed_materials), CHUNK_SIZE):
+            chunk = changed_materials[i : i + CHUNK_SIZE]
+            basic_by_material, descriptions_by_material, mrp_by_material, unit_by_material, descriptions_by_texttype_material = fetch_all_data(
+                cols, materials_filter=chunk
+            )
+            materials = list(basic_by_material.keys())
+            extra_signals = fetch_extra_signals(materials_filter=chunk)
+            results, _issue_type_counter = compute_scores(
+                materials, basic_by_material, descriptions_by_material, unit_by_material, cols,
+                dominant_category_by_matgrp, dominant_spec_table_by_matgrp, group_counts, group_samples,
+                extra_signals, descriptions_by_texttype_material,
+            )
+            write_local_results(results)
+            total_reprocessed += len(results)
+            print(f"   [delta] {total_reprocessed}/{len(changed_materials)} malzeme yeniden hesaplandi ve yazildi.")
+        print(f"\n   Toplam {total_reprocessed} malzeme yeniden hesaplandi, {len(removed_materials)} malzeme kapsam disi kaldigi icin silindi.\n")
+
+        stored_count = len(_read_stored_materials())
+        if stored_count != len(active_materials):
+            print(
+                f"   [UYARI] Yerel depoda {stored_count} malzeme var ama aktif kapsamda {len(active_materials)} "
+                "malzeme olmali - incelenmeli."
+            )
+        else:
+            print(f"   [dogrulama] Yerel depodaki malzeme sayisi ({stored_count}) aktif kapsamla eslesiyor.")
+
+        print("5/5 Ozet, yerel deponun GUNCEL/TAM durumundan yeniden hesaplaniyor (sadece bu calistirmada degisenlerden degil)...")
+        summary = _build_summary_from_store()
+        materials_sample_for_portfolio = None
     else:
+        if delta_mode:
+            print("Not: yerel depoda kayit yok - ilk calistirma icin DELTA atlanip TAM analiz yapiliyor.\n")
         print(f"Not: TAM calistirma - {BATCH_SIZE} malzemelik parcalar halinde, iki gecisli (once global istatistik, sonra skor) islenecek.\n")
 
         print("2/5 PASS 1: mukerrer risk / siniflandirma icin global istatistikler hesaplaniyor (hafif, TUM malzemeler batch batch taranir)...")
@@ -1762,6 +2049,7 @@ def main() -> None:
 
         print("3/5 PASS 2: her parca icin tam veri okunuyor, skorlanip yerel dosyaya aninda yaziliyor...")
         ensure_local_store()
+        _clear_local_store()
         accumulator = SummaryAccumulator()
         total_materials = 0
         with ThreadPoolExecutor(max_workers=PASS2_WORKERS) as pass2_executor:
@@ -1802,7 +2090,7 @@ def main() -> None:
         else:
             print(f"   [dogrulama] Islenen malzeme sayisi ({total_materials}) IASMATBASIC COUNT(*) ile eslesiyor.")
 
-        materials_sample = None  # compute_portfolio_insights icin - tam calistirmada hala filtresiz/toplu (bkz. asagidaki NOT)
+        materials_sample_for_portfolio = None  # compute_portfolio_insights icin - tam calistirmada hala filtresiz/toplu (bkz. asagidaki NOT)
 
     with open(SUMMARY_PATH, "w", encoding="utf-8") as f:
         json.dump(summary, f, ensure_ascii=False, indent=2, default=str)
@@ -1815,7 +2103,7 @@ def main() -> None:
     # suresi/bellek kullanimi gozlemlenmeli, gerekirse ayni batch mekanizmasina
     # (iter_material_batches) tasinmalidir.
     print("\nPortfoy genelinde nadir konfigurasyon secenekleri hesaplaniyor (Gorev 27)...")
-    portfolio_insights = compute_portfolio_insights(materials_sample)
+    portfolio_insights = compute_portfolio_insights(materials_sample_for_portfolio)
     with open(PORTFOLIO_INSIGHTS_PATH, "w", encoding="utf-8") as f:
         json.dump(portfolio_insights, f, ensure_ascii=False, indent=2, default=str)
     print(f"   {len(portfolio_insights)} nadir opsiyon bulundu, yazildi: {PORTFOLIO_INSIGHTS_PATH}")

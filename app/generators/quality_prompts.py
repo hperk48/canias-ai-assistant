@@ -160,7 +160,10 @@ def build_single_translation_draft_prompt(material_no: str, reference_text: str,
         "Sen bir ERP master data çeviri asistanısın. Aşağıdaki Türkçe KISA malzeme "
         f"açıklaması için {target_lang_label} dilinde, teknik/endüstriyel "
         "terminolojiye uygun TASLAK bir çeviri öner. SADECE çeviriyi yaz, başka "
-        "hiçbir şey ekleme (tırnak işareti, açıklama, başlık yok).\n\n"
+        "hiçbir şey ekleme - tırnak işareti yok, açıklama yok, başlık/etiket yok "
+        "('Malzeme:', 'Material:' veya benzeri hiçbir önek KULLANMA). Yanıtın "
+        "TAMAMI, doğrudan IASMATX.STEXT alanına yazılacak tek satırlık metnin "
+        "kendisi olmalı.\n\n"
         f"Malzeme: {material_no}\n"
         f"Türkçe açıklama: {reference_text}"
     )

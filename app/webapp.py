@@ -62,6 +62,7 @@ import math
 import re
 import sqlite3
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 from pathlib import Path
 
@@ -1434,8 +1435,19 @@ def _gauge_dasharray(score) -> str:
 # --------------------------------------------------------------------------
 
 def _local_connection() -> sqlite3.Connection:
+    """DIKKAT (canli testte gozlemlendi - bkz. proje notlari): sunucu
+    threaded=True ile calisirken (bkz. app.run() - bulk-generate'in sunucuyu
+    tikamasini onlemek icin eklendi), arka planda surekli atilan HEAD/GET
+    istekleri (saglik kontrolu vb.) ile bir yazma islemi (orn.
+    _update_local_cache_after_write) AYNI ANDA bu SQLite dosyasina baglanmaya
+    calisirsa, varsayilan (rollback-journal) modda yazma SESSIZCE kaybolabilir
+    (hata firlatilmadan). WAL modu + busy_timeout, okuyucularin yazariyi
+    ENGELLEMEMESINI saglayarak bu sorunu cozer - tam olarak bu 'cok okuyucu +
+    ara sira yazici' erisim deseni icin tasarlanmis bir SQLite ozelligi."""
     conn = sqlite3.connect(QUALITY_DB_PATH)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")
     return conn
 
 
@@ -2602,6 +2614,31 @@ BULK_APPLY_RESULT_TEMPLATE = ("""
 """).replace("__STYLE__", BASE_HEAD)
 
 
+def _generate_one_bulk_draft(
+    material_no: str, texttype: str, target_langu: str, langu_label: str
+) -> tuple[str, dict | None]:
+    """issue_bulk_generate()'in ThreadPoolExecutor worker'ı - TEK bir malzeme
+    için taslak üretir (Oracle okuma + AI çağrısı, ikisi de I/O-bound). Döner:
+    (material_no, draft_dict) - draft_dict None ise malzeme atlanmış demektir
+    (referans metin yok veya AI hata verdi)."""
+    try:
+        if texttype == "B":
+            reference_text = (fetch_material_descriptions(material_no).get("T") or {}).get("stext")
+        else:
+            descs_by_tt = fetch_material_descriptions_by_texttype(material_no)
+            reference_text = (descs_by_tt.get(texttype, {}).get("T") or {}).get("stext")
+        if not reference_text:
+            return material_no, None
+        prompt = quality_prompts.build_single_translation_draft_prompt(
+            material_no, reference_text, langu_label
+        )
+        draft = _clean_single_translation_draft(generate_explanation(prompt))
+        return material_no, {"material": material_no, "reference_text": reference_text, "draft": draft}
+    except Exception as exc:
+        print(f"[uyari] Toplu taslak başarısız (material={material_no}, langu={target_langu}): {exc}")
+        return material_no, None
+
+
 @app.route("/eksiklikler/bulk-generate", methods=["POST"])
 def issue_bulk_generate():
     """'Hepsi İçin Taslak Oluştur' (kullanıcı isteği: işi kolaylaştırmak) -
@@ -2611,7 +2648,15 @@ def issue_bulk_generate():
     ZORUNLUDUR: burada hiçbir şey Oracle'a yazılmaz, sadece taslak
     gösterilir. Onay/yazma adımı issue_bulk_apply()'dadır - tıpkı tekil
     material_generate_single_translation/material_apply_translation
-    akışının aynısı, sadece N malzeme için TEK ekranda."""
+    akışının aynısı, sadece N malzeme için TEK ekranda.
+
+    PERFORMANS NOTU (canlı Oracle ile test edilirken gözlemlendi): eskiden bu
+    döngü SIRALI çalışıyordu - 300 malzemelik bir grupta her biri ayrı bir
+    canlı AI çağrısı (1-3 sn) gerektirdiği için tek istek 10+ dakika sürüyor
+    ve tek-thread'li Flask geliştirme sunucusunu o süre boyunca TAMAMEN
+    tıkıyordu (başka hiçbir istek cevaplanamıyordu). Malzemeler birbirinden
+    BAĞIMSIZ olduğu için (quality_analysis.py'deki fetch_extra_signals ile
+    AYNI mantık) artık ThreadPoolExecutor ile PARALEL işleniyor."""
     texttype = request.form.get("texttype", "B")
     if texttype not in ALL_TEXTTYPES:
         texttype = "B"
@@ -2629,24 +2674,22 @@ def issue_bulk_generate():
     elif target_langu not in LANGUAGE_LABELS or target_langu == "T":
         error = "Geçersiz dil."
     else:
-        for material_no in materials:
-            try:
-                if texttype == "B":
-                    reference_text = (fetch_material_descriptions(material_no).get("T") or {}).get("stext")
+        draft_by_material: dict[str, dict] = {}
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            futures = {
+                executor.submit(_generate_one_bulk_draft, m, texttype, target_langu, langu_label): m
+                for m in materials
+            }
+            for future in as_completed(futures):
+                material_no, draft_entry = future.result()
+                if draft_entry is not None:
+                    draft_by_material[material_no] = draft_entry
                 else:
-                    descs_by_tt = fetch_material_descriptions_by_texttype(material_no)
-                    reference_text = (descs_by_tt.get(texttype, {}).get("T") or {}).get("stext")
-                if not reference_text:
                     skipped.append(material_no)
-                    continue
-                prompt = quality_prompts.build_single_translation_draft_prompt(
-                    material_no, reference_text, langu_label
-                )
-                draft = generate_explanation(prompt)
-                drafts.append({"material": material_no, "reference_text": reference_text, "draft": draft})
-            except Exception as exc:
-                print(f"[uyari] Toplu taslak başarısız (material={material_no}, langu={target_langu}): {exc}")
-                skipped.append(material_no)
+        # Orijinal (sayfadaki) sırayı koru - ThreadPoolExecutor tamamlanma
+        # sırası istek sırasıyla aynı olmayabilir, kullanıcı deneyimi için
+        # tutarlı bir sıralama önemli.
+        drafts = [draft_by_material[m] for m in materials if m in draft_by_material]
 
     return render_template_string(
         BULK_TRANSLATE_TEMPLATE, header_subtitle="Toplu çeviri taslağı - gözden geçirip onaylayın",
@@ -3222,6 +3265,35 @@ def material_suggest_translation(material_no):
     )
 
 
+def _clean_single_translation_draft(text: str) -> str:
+    """Canli Oracle verisiyle test edilirken gozlemlendi: build_single_translation_draft_prompt
+    'SADECE ceviriyi yaz, baska hicbir sey ekleme' diye acikca istese de, AI
+    bazen yine de 'Malzeme: 201702007' / 'English description: ...' gibi
+    etiket/baslik satirlari ekliyor - bu, checker fark etmeden onaylarsa
+    STEXT'e kirli veri yazilmasina yol acar. Bu fonksiyon bilinen etiket
+    kaliplarini TEMIZLER (savunma katmani) - ama nihai sorumluluk yine
+    checker'in yazmadan once taslagi gozden gecirmesindedir."""
+    text = (text or "").strip()
+    if len(text) >= 2 and text[0] in "\"'" and text[-1] == text[0]:
+        text = text[1:-1].strip()
+    cleaned_lines = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        # Sadece "Malzeme: 201702007" / "Material: 201702007" gibi kod-etiketi
+        # satirlarini oldugu gibi at (gercek icerik tasimazlar).
+        if re.match(r"^(malzeme|material)\s*:\s*\S+$", line, re.IGNORECASE):
+            continue
+        # Satir basindaki kisa "<Etiket>:" onekini kaldir (orn. "English description: ...").
+        match = re.match(r"^[\wçğıöşüÇĞİÖŞÜ ]{1,40}:\s*(.+)$", line)
+        if match:
+            line = match.group(1).strip()
+        if line:
+            cleaned_lines.append(line)
+    return " ".join(cleaned_lines) if cleaned_lines else text
+
+
 @app.route("/material/<material_no>/generate-single-translation", methods=["POST"])
 def material_generate_single_translation(material_no):
     """Maker-checker akisinin 1. adimi ('maker'): eksik olan TEK bir dil icin AI
@@ -3261,7 +3333,7 @@ def material_generate_single_translation(material_no):
                     # ai_lang (AI'in yorum/etiket dili) ile target_langu (Oracle'a
                     # yazilacak malzeme AÇIKLAMA dili) FARKLI kavramlardir. Cikti zaten
                     # target_langu'da isteniyor, ayrica ai_lang'e "cevrilmemeli".
-                    single_translation_draft = generate_explanation(prompt)
+                    single_translation_draft = _clean_single_translation_draft(generate_explanation(prompt))
                     single_translation_lang = target_langu
                     single_translation_texttype = texttype
                 except Exception as exc:
@@ -3829,4 +3901,12 @@ def export_docx():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    # threaded=True: bulk-generate gibi uzun suren (10lu/100lu AI cagrisi
+    # gerektiren) istekler artik kendi icinde paralel calissa da TEK bir HTTP
+    # istegi olarak sunucuyu bir sure mesgul eder - threaded=True olmadan
+    # Flask'in gelistirme sunucusu tek seferde SADECE 1 istegi isler, yani bu
+    # sure boyunca kullanici baska hicbir sayfayi (orn. ayni tarayicida farkli
+    # bir tab'da) acamaz. threaded=True ile bu tip uzun istekler diger
+    # isteklerin cevaplanmasini ENGELLEMEZ (gercek Oracle ile canli testte
+    # gozlemlendi - bkz. proje notlari).
+    app.run(debug=True, threaded=True)
