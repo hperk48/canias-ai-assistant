@@ -191,9 +191,19 @@ REGISTRY: dict[str, ModuleSpec] = {
             ),
         ),
     ),
-    # VPN/erisim onayi saglandiginda ayni desenle doldurulacak. Su an tables
-    # bos ve enabled=False - yani AI bu modulleri henuz hic goremiyor, sadece
-    # "hazir bekleyen" bir yer tutucu.
+    # DIKKAT (VPN erisimiyle dogrulandi - eskiden "VPN/erisim onayi
+    # saglaninca doldurulacak" deniyordu, bu yanlisti): mevcut Oracle
+    # baglantisinin gordugu HAUSTEMP semasinda TOPLAM 30 tablo var, HEPSI
+    # malzeme ana verisiyle ilgili (IASMAT*/HAKMAT*/HAK<makine tipi>* spec
+    # tablolari) - satinalma siparisi, satis siparisi veya stok HAREKETI
+    # (giris/cikis islem gecmisi) tablosu bu baglantida HIC YOK. ALL_TABLES
+    # sadece bu Oracle kullanicisinin SELECT yetkisi oldugu tablolari listeler,
+    # yani bu VPN/ag erisimi meselesi degil, Oracle YETKI (grant) meselesi -
+    # bu tablolar ayni/farkli bir Oracle semasinda gercekten varsa bile, bu
+    # kullaniciya ACIKCA yetki verilmeden gorunmezler. Doldurmak icin: (1) IT
+    # bu Oracle kullanicisina (veya yeni bir kullaniciya) ilgili tablolarda
+    # SELECT yetkisi vermeli, (2) o zaman gercek kolon adlari get_columns() ile
+    # kesfedilip (tahmin edilmeden) buraya TEK TEK eklenir.
     "satinalma": ModuleSpec(key="satinalma", label="Satınalma Siparişleri"),
     "satis": ModuleSpec(key="satis", label="Satış Siparişleri"),
     "stok": ModuleSpec(key="stok", label="Stok Hareketleri"),

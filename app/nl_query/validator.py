@@ -58,6 +58,25 @@ def validate(intent: QueryIntent) -> QueryIntent:
     if bad_filters:
         raise QueryRejected(f"Bu kolon(lar)da filtre kurulamaz: {', '.join(sorted(bad_filters))}")
 
+    # DIKKAT (canli testte gozlemlendi): prompt AI'a "filters SADECE esitlik
+    # degeri tasir, operator/aralik/kismi eslesme YOK" diye acikca soylese de,
+    # kucuk/yerel model bazen yine de deger METNININ ICINE bir operator
+    # sokusturuyor (orn. filters={"translation": "<1"} - bu, validate()'in
+    # kolon-adi kontrolunden gecer ama SQL'de METIN esitligi olarak calisir,
+    # hicbir zaman eslesmez ve SESSIZCE bos sonuc doner). Bu, prompt seviyesinde
+    # cozulemeyecek bir guvenilirlik sorunu oldugu icin burada, KOD seviyesinde
+    # engellenir - AI'in talimata uymasina bagli kalinmaz.
+    _OPERATOR_CHARS = set("<>!%*")
+    suspicious = {
+        col: val for col, val in intent.filters.items()
+        if isinstance(val, str) and (_OPERATOR_CHARS & set(val))
+    }
+    if suspicious:
+        raise QueryRejected(
+            "Bu soru sadece TAM eşitlik (=) ile ifade edilebilen bir filtreye çevrilemedi "
+            f"(operatör/aralık/kısmi eşleşme içeren değer üretildi: {suspicious})."
+        )
+
     if table.required_scope and table.required_scope not in intent.filters:
         raise QueryRejected(
             f"Bu tablo için '{table.required_scope}' filtresi zorunlu "

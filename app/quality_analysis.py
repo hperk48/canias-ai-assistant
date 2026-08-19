@@ -797,7 +797,20 @@ def compute_portfolio_insights(materials_filter: list[str] | None = None, top_n:
     kullaniyor" sorusuna dogrudan veri-odakli bir cevap.
 
     Tek bir malzemeye ozgu degildir, bu yuzden compute_scores()/results
-    icine degil, ayri bir dosyaya (PORTFOLIO_INSIGHTS_PATH) yazilir."""
+    icine degil, ayri bir dosyaya (PORTFOLIO_INSIGHTS_PATH) yazilir.
+
+    OLCEK NOTU (cozuldu - genel saglik taramasinda olculdu): eskiden bu
+    fonksiyon her HAK* tablosunun TUM satirlarini (sadece IS<ALAN>
+    kolonlariyla olsa da) Oracle'dan Python'a cekip SAYMAYI Python'da
+    yapiyordu - gercek Oracle'da olculdu: 13.7s. Artik sayim SQL'in
+    SUM(CASE WHEN ...) ile dogrudan Oracle tarafinda yapiliyor, tablo basina
+    SADECE 1 satir (COUNT + her IS<ALAN> icin secili sayisi) donuyor - Python'a
+    hicbir zaman tum satirlar tasinmiyor.
+
+    IS<ALAN> kolonlari tablodan tabloya (hatta ayni tabloda kolondan kolona)
+    NUMBER veya VARCHAR2 olabiliyor (gercek ortamda dogrulandi) - TO_CHAR() bu
+    ikisini AYNI sekilde ele alir ve NUMBER=0/VARCHAR2='0' ikisini de 'secili
+    degil' sayar, ayrica dolayli tur donusumu hatasindan (ORA-01722) kacinir."""
     insights: list[dict] = []
     for table_name in _PORTFOLIO_INSIGHT_TABLES:
         try:
@@ -806,14 +819,26 @@ def compute_portfolio_insights(materials_filter: list[str] | None = None, top_n:
             if not is_cols:
                 continue
             where_clause, filter_params = _build_where_clause(table_name, materials_filter)
-            rows = fetch_all(
-                f"SELECT {', '.join(is_cols)} FROM {resolve_table(table_name)}{where_clause}", filter_params
+            # Genel/kisa takma adlar (S0, S1, ...) kullanilir - gercek kolon
+            # adi + "_SEL" birlesimi Oracle'in tanimlayici uzunluk sinirini
+            # (30 karakter, eski Oracle surumlerinde) asabilirdi.
+            aliases = [f"S{i}" for i in range(len(is_cols))]
+            sum_exprs = ", ".join(
+                f"SUM(CASE WHEN {c} IS NOT NULL AND TO_CHAR({c}) NOT IN ('0', '0.0') THEN 1 ELSE 0 END) AS {a}"
+                for c, a in zip(is_cols, aliases)
             )
-            total = len(rows)
+            rows = fetch_all(
+                f"SELECT COUNT(*) AS TOTAL, {sum_exprs} FROM {resolve_table(table_name)}{where_clause}",
+                filter_params,
+            )
+            if not rows:
+                continue
+            row = rows[0]
+            total = row.get("TOTAL") or 0
             if not total:
                 continue
-            for is_col in is_cols:
-                selected = sum(1 for r in rows if r.get(is_col))
+            for is_col, alias in zip(is_cols, aliases):
+                selected = row.get(alias) or 0
                 if selected == 0:
                     continue  # hic kullanilmayan alan - "nadir opsiyon" degil, muhtemelen kullanim disi/eski alan
                 insights.append({
