@@ -2106,8 +2106,21 @@ def _matgrp_breakdown_from_rows(rows: list[dict]) -> list[dict]:
 
 
 def _header_subtitle(stats: dict) -> str:
+    """DIKKAT (genel saglik taramasinda bulundu): quality_analysis.py analyzed_at'i
+    SQLite'a HER ZAMAN duz metin (str(datetime)) olarak yazar (bkz. write_local_results) -
+    sqlite3 bunu otomatik datetime'a CEVIRMEZ (detect_types kullanilmiyor), bu yuzden
+    MAX(analyzed_at) sorgusundan donen deger HER ZAMAN bir str'dir, hicbir zaman
+    hasattr(last, 'strftime') True olmaz - "Son analiz" alani analiz gercekten
+    yapilmis olsa bile HER ZAMAN 'bilinmiyor' gosteriyordu. Once str->datetime
+    parse denenir, basarisiz olursa (orn. hic analiz yapilmamis, deger None) yine
+    'bilinmiyor'a duser."""
     total = stats.get("total") or 0
     last = stats.get("last_analyzed")
+    if isinstance(last, str):
+        try:
+            last = datetime.fromisoformat(last.replace(" ", "T", 1))
+        except ValueError:
+            last = None
     last_text = last.strftime("%d.%m.%Y %H:%M") if hasattr(last, "strftime") else "bilinmiyor"
     return f"{total} malzeme analiz edildi · Son analiz: {last_text}"
 
@@ -2199,12 +2212,39 @@ def count_flagged_materials() -> int:
     return row["cnt"] if row else 0
 
 
+def _local_store_fingerprint() -> tuple:
+    """Yerel deponun 'versiyonunu' ucuza ozetler (COUNT + MAX(analyzed_at)) -
+    top_issue_categories()/build_issue_tree() gibi PAHALI (TUM satirlarin
+    flagged_issues metnini okuyup parse eden) hesaplarin sonucunu onbelleklemek
+    icin fingerprint/anahtar olarak kullanilir: DIKKAT (genel saglik
+    taramasinda olculdu) - top_issue_categories() TEK BASINA dashboard
+    yuklemesinin ~3.4s'sini, build_issue_tree() ise /eksiklikler sayfasinin
+    buyuk kismini olusturuyordu (107K malzeme olceginde HER sayfa
+    yuklemesinde TEKRAR TEKRAR TUM satirlar okunup parse ediliyordu). Veri
+    (yeni tam/delta analiz calistirilana kadar) degismedigi surece bu
+    fingerprint de degismez - onbellekleme bu durumda maliyeti ucuz bir
+    COUNT(*) sorgusuna indirir."""
+    with _local_connection() as conn:
+        row = conn.execute("SELECT COUNT(*) AS cnt, MAX(analyzed_at) AS last FROM mat_quality_scores").fetchone()
+    return (row["cnt"], row["last"]) if row else (0, None)
+
+
+_top_issue_categories_cache: dict = {"key": None, "value": None}
+
+
 def top_issue_categories(limit: int = 6) -> list[dict]:
     """Dashboard'daki 'Eksiklikler' kartinda onizleme olarak gosterilecek en
     sik gorulen KATEGORILERI (build_issue_tree() ile ayni kategori mantigi -
     ' - ' ayracinin ONCESI, orn. 'Temel açıklama') dondurur. build_issue_tree()
     kadar detayli degildir (malzeme listesi/detay tutmaz) - sadece dashboard
-    onizlemesi icin hafif bir sayim."""
+    onizlemesi icin hafif bir sayim.
+
+    Sonuc bir surec-ici onbellekte tutulur (bkz. _local_store_fingerprint) -
+    veri degismedigi surece TEKRAR hesaplanmaz."""
+    cache_key = (_local_store_fingerprint(), limit)
+    if _top_issue_categories_cache["key"] == cache_key:
+        return _top_issue_categories_cache["value"]
+
     with _local_connection() as conn:
         rows = conn.execute("SELECT flagged_issues FROM mat_quality_scores").fetchall()
     counter: Counter = Counter()
@@ -2221,7 +2261,10 @@ def top_issue_categories(limit: int = 6) -> list[dict]:
             else:
                 category = issue.split(" - ", 1)[0] if " - " in issue else "Diğer Tespitler"
             counter[category] += 1
-    return [{"category": c, "count": n} for c, n in counter.most_common(limit)]
+    result = [{"category": c, "count": n} for c, n in counter.most_common(limit)]
+    _top_issue_categories_cache["key"] = cache_key
+    _top_issue_categories_cache["value"] = result
+    return result
 
 
 # Detay metninden ("Temel açıklama" kategorisi + "İtalyanca açıklaması eksik"
@@ -2262,6 +2305,9 @@ def _normalize_issue_detail(issue: str) -> str:
     return issue
 
 
+_build_issue_tree_cache: dict = {"key": None, "value": None}
+
+
 def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
     """Yerel SQLite'taki (mat_quality_scores) TUM malzemelerin flagged_issues
     metnini okuyup, her bir ayrı tespiti iki seviyeli bir ağaca gruplar:
@@ -2281,7 +2327,17 @@ def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
     limit_per_detail ile sınırlanır (sayfanın şişmesini önlemek için).
 
     Döner: (categories, total_flagged_materials) - categories sayıca azalan
-    sırada [{"category", "count", "details": [{"detail","count","materials","truncated"}]}]."""
+    sırada [{"category", "count", "details": [{"detail","count","materials","truncated"}]}].
+
+    Sonuc bir surec-ici onbellekte tutulur (bkz. _local_store_fingerprint,
+    top_issue_categories() ile ayni desen) - /eksiklikler sayfasi 107K
+    olcekte HER yuklemede bu fonksiyonu cagirdigi icin (genel saglik
+    taramasinda olculdu: ~4-5s), onbellekleme veri degismedigi surece bu
+    maliyeti ucuz bir COUNT(*) sorgusuna indirir."""
+    cache_key = (_local_store_fingerprint(), limit_per_detail)
+    if _build_issue_tree_cache["key"] == cache_key:
+        return _build_issue_tree_cache["value"]
+
     with _local_connection() as conn:
         rows = conn.execute("SELECT material, overall, flagged_issues FROM mat_quality_scores").fetchall()
 
@@ -2337,7 +2393,10 @@ def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
             })
         categories.append({"category": category, "count": cat_node["count"], "details": details})
 
-    return categories, total_flagged_materials
+    result = categories, total_flagged_materials
+    _build_issue_tree_cache["key"] = cache_key
+    _build_issue_tree_cache["value"] = result
+    return result
 
 
 def split_language_matrix(categories: list[dict]) -> tuple[list[dict], list[dict]]:
@@ -3570,6 +3629,34 @@ def material_add_alternate(material_no):
     )
 
 
+def _strip_self_from_candidate_list(text: str, material_no: str, ai_lang: str) -> str:
+    """Canli testte gozlemlendi: check-duplicates/check-spec-duplicates/
+    suggest-alternative promptlari AI'a ACIKCA 'SADECE verilen peer listesinden
+    sec' diyor (bkz. quality_prompts.py) ve fetch_matgrp_peers()/fetch_spec_peers()
+    zaten INCELENEN malzemeyi peer listesinden CIKARIYOR - buna ragmen AI (Ollama)
+    bazen ilk satirdaki (virgullu malzeme listesi) cevaba INCELENEN malzemenin
+    KENDI numarasini da ekliyor (orn. 'MÜKERRER ADAYLARI: 201702007,201703007'
+    iken 201702007 incelenen malzemenin kendisi). Bu, sadece cikti biciminin
+    BILINEN ILK SATIRINDAN (malzeme listesi) kendi numarasini siler - ikinci
+    satirdaki (gerekce) serbest metne DOKUNMAZ, cunku orada malzeme numarasindan
+    bahsedilmesi (orn. '201702007 ile ayni pozisyonda') gecerli/beklenen bir
+    durumdur."""
+    lines = text.splitlines()
+    if not lines or ":" not in lines[0]:
+        return text
+    label, _, value = lines[0].partition(":")
+    items = [v.strip() for v in value.split(",") if v.strip()]
+    filtered = [v for v in items if v != material_no]
+    if len(filtered) == len(items):
+        return text  # kendi numarasi zaten yoktu
+    if filtered:
+        new_value = ", ".join(filtered)
+    else:
+        new_value = quality_prompts._l(ai_lang)["none_word"]
+    lines[0] = f"{label}: {new_value}"
+    return "\n".join(lines)
+
+
 @app.route("/material/<material_no>/check-duplicates", methods=["POST"])
 def material_check_duplicates(material_no):
     result, error, descriptions, extras = _load_material_page_data(material_no)
@@ -3591,7 +3678,7 @@ def material_check_duplicates(material_no):
             else:
                 try:
                     prompt = quality_prompts.build_semantic_duplicate_prompt(material_no, own_text, peers, ai_lang)
-                    duplicate_check = _generate_ai_text(prompt, ai_lang)
+                    duplicate_check = _strip_self_from_candidate_list(_generate_ai_text(prompt, ai_lang), material_no, ai_lang)
                 except Exception as exc:
                     print(f"[uyari] Semantik mukerrer kontrolu basarisiz (material={material_no}): {exc}")
                     duplicate_check_error = "AI şu an yoğun görünüyor, birkaç saniye sonra tekrar deneyin."
@@ -3721,7 +3808,7 @@ def material_check_spec_duplicates(material_no):
                         prompt = quality_prompts.build_spec_duplicate_prompt(
                             material_no, identity["table"], identity["fields"], peers, ai_lang
                         )
-                        spec_duplicate_check = _generate_ai_text(prompt, ai_lang)
+                        spec_duplicate_check = _strip_self_from_candidate_list(_generate_ai_text(prompt, ai_lang), material_no, ai_lang)
                     except Exception as exc:
                         print(f"[uyari] Sayisal spec mukerrer kontrolu basarisiz (material={material_no}): {exc}")
                         spec_duplicate_check_error = "AI şu an yoğun görünüyor, birkaç saniye sonra tekrar deneyin."
@@ -3754,7 +3841,7 @@ def material_suggest_alternative(material_no):
             else:
                 try:
                     prompt = quality_prompts.build_alternative_suggestion_prompt(material_no, own_text, peers, ai_lang)
-                    alternative_suggestion = _generate_ai_text(prompt, ai_lang)
+                    alternative_suggestion = _strip_self_from_candidate_list(_generate_ai_text(prompt, ai_lang), material_no, ai_lang)
                 except Exception as exc:
                     print(f"[uyari] Alternatif oneri basarisiz (material={material_no}): {exc}")
                     alternative_suggestion_error = "AI şu an yoğun görünüyor, birkaç saniye sonra tekrar deneyin."
