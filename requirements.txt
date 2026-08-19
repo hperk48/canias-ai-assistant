@@ -4,3 +4,8 @@ python-dotenv>=1.0.0
 Faker>=25.0.0
 Flask>=3.0.0
 python-docx>=1.2.0
+
+# Uretim WSGI sunucusu - SADECE Linux'ta kurulur (sys_platform marker),
+# Windows'taki gelistirme ortamini etkilemez. Gunicorn Windows'ta calismaz
+# (fcntl gibi Unix'e ozgu modullere bagli) - bkz. deploy/README.md.
+gunicorn>=21.0.0; sys_platform != "win32"

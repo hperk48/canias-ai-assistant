@@ -1,0 +1,26 @@
+[Unit]
+Description=Canias AI Malzeme Kalite Asistani (gunicorn)
+After=network.target
+
+[Service]
+# IT: asagidaki 3 satiri gercek sunucu bilgilerine gore doldurun.
+User=canias-ai
+WorkingDirectory=/opt/canias-ai-assistant
+EnvironmentFile=/opt/canias-ai-assistant/.env
+
+# --workers: CPU sayisina gore ayarlanabilir (baslangic icin 2-4 yeterli -
+# bu uygulama Oracle'a IO-bound sorgular atiyor, CPU-yogun degil).
+# --timeout: bazi AI/analiz cagrilari uzun surebilir (bkz. app/generators/
+# local_ai.py - soguk Ollama baslangici birkac dakika surebilir), varsayilan
+# gunicorn timeout'u (30s) bu istekleri erken keser.
+ExecStart=/opt/canias-ai-assistant/.venv/bin/gunicorn \
+    --workers 4 \
+    --timeout 300 \
+    --bind 127.0.0.1:5000 \
+    app.webapp:app
+
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

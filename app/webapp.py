@@ -2874,14 +2874,19 @@ def issue_tree():
 @app.route("/", methods=["GET"])
 def dashboard():
     ctx = _build_dashboard_context(request.args)
-    # Kullanici karari: sayfa HER ZAMAN "Genel Bakış" ile acilmali - eskiden
-    # URL'de eski/kalinti filtre parametreleri varsa (orn. bir onceki
-    # oturumdan kalma bookmark) otomatik olarak "Arama & Filtre" sekmesine
-    # atliyordu, bu kafa karistirici bulundu. Sadece BU istekte gercekten bir
-    # dogal dil arama HATASI varsa (nl_error) kullaniciya hemen gosterilecek
-    # sekilde "Arama & Filtre" acilir - filtre/nl_disabled durumu ARTIK
-    # sekmeyi degistirmez.
-    active_tab = "arama" if ctx["nl_error"] else "genel"
+    # DIKKAT (genel saglik taramasinda bulunan gercek hata): hem MATGRP
+    # dropdown'u (Genel Bakış sekmesindeki form) hem dogal dilde arama
+    # (Arama & Filtre sekmesindeki form) SONUCLARI, panel-arama icindeki
+    # AYNI ortak 'Filtre / Sorgu Sonuçları' kutusuna (has_filters/filtered,
+    # bkz. _build_dashboard_context) yazilir. active_tab HER ZAMAN "genel"
+    # donseydi (eski davranis), bu sonuclar DOGRU HESAPLANMIS OLSA BILE
+    # kullaniciya hic gorunmezdi - sekme "Arama & Filtre"ye acilmadigi icin.
+    # Bu yuzden: gercekten gosterilecek bir sey varsa (filtre sonucu VEYA
+    # dogal dil arama hatasi) sekme "arama" acilir; hicbir filtre/sonuc
+    # yoksa (orn. eski bir bookmark'tan bos bir URL'e gelinmesi) "genel"de
+    # kalinir - eski tasarim kararinin (kafa karistirici sekme atlamasini
+    # onlemek) ozu boylece korunur, ama GERCEK bir sonuc varken gizlenmez.
+    active_tab = "arama" if (ctx["nl_error"] or ctx["has_filters"]) else "genel"
     return render_template_string(
         DASHBOARD_TEMPLATE, ai_summary=None, ai_summary_error=None, active_tab=active_tab,
         **_NL_QUERY_DEFAULTS, **_EXTRA_DASHBOARD_DEFAULTS, **ctx
