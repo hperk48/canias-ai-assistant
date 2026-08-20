@@ -150,7 +150,7 @@ PORTFOLIO_INSIGHTS_JSON_PATH = Path(__file__).resolve().parent / "reports" / "po
 
 MANUAL_REVIEW_THRESHOLD = 60
 DASHBOARD_LIMIT = 10
-FILTER_RESULT_LIMIT = 50
+FILTER_RESULT_LIMIT = 25
 GAUGE_RADIUS = 30
 GAUGE_CIRCUMFERENCE = 2 * math.pi * GAUGE_RADIUS
 
@@ -1081,14 +1081,19 @@ MATERIAL_TEMPLATE = ("""
           </details>
         {% endif %}
 
-        <p class="section-title">Tespitler</p>
         {% if result.issues %}
-          <ul class="issues">
-            {% for issue in result.issues %}
-              <li><span class="icon">⚠️</span><span>{{ issue }}</span></li>
-            {% endfor %}
-          </ul>
+          <details class="ai-tool">
+            <summary><i class="ti ti-alert-triangle tool-icon"></i> Tespitler <span class="badge neutral" style="margin-left:8px;">{{ result.issues|length }}</span></summary>
+            <div class="ai-tool-body">
+              <ul class="issues">
+                {% for issue in result.issues %}
+                  <li><span class="icon">⚠️</span><span>{{ issue }}</span></li>
+                {% endfor %}
+              </ul>
+            </div>
+          </details>
         {% else %}
+          <p class="section-title">Tespitler</p>
           <p class="no-issues">✅ Tespit edilen bir sorun yok.</p>
         {% endif %}
 
@@ -2573,7 +2578,7 @@ def _lookup_issue_detail(category: str, detail: str) -> dict | None:
     return None
 
 
-ISSUE_DETAIL_PAGE_SIZE = 50
+ISSUE_DETAIL_PAGE_SIZE = 25
 
 
 ISSUE_DETAIL_TEMPLATE = ("""
@@ -2590,7 +2595,7 @@ ISSUE_DETAIL_TEMPLATE = ("""
 """ + HEADER_BLOCK + """
 
     <div class="card">
-      <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
+      <a class="btn btn-outline" href="{{ url_for('issue_tree', open=back_open) if back_open else url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
 
       {% if not found %}
         <p class="notice">⚠ Bu eksiklik türü bulunamadı (veri değişmiş olabilir, listeye geri dönüp tekrar deneyin).</p>
@@ -2605,9 +2610,10 @@ ISSUE_DETAIL_TEMPLATE = ("""
         <form method="get" action="{{ url_for('issue_detail_view') }}" class="search-inline">
           <input type="hidden" name="category" value="{{ category }}">
           <input type="hidden" name="detail" value="{{ detail }}">
+          <input type="hidden" name="open" value="{{ back_open }}">
           <input type="text" name="q" value="{{ q }}" placeholder="Malzeme numarasında ara (örn. 501)">
           <button type="submit" class="btn btn-outline"><i class="ti ti-search"></i> Ara</button>
-          {% if q %}<a class="btn btn-outline" href="{{ url_for('issue_detail_view', category=category, detail=detail) }}">Temizle</a>{% endif %}
+          {% if q %}<a class="btn btn-outline" href="{{ url_for('issue_detail_view', category=category, detail=detail, open=back_open) }}">Temizle</a>{% endif %}
         </form>
 
         {% if bulk_translatable and allow_live_ai and total > 0 %}
@@ -2615,6 +2621,7 @@ ISSUE_DETAIL_TEMPLATE = ("""
             <input type="hidden" name="category" value="{{ category }}">
             <input type="hidden" name="detail" value="{{ detail }}">
             <input type="hidden" name="q" value="{{ q }}">
+            <input type="hidden" name="open" value="{{ back_open }}">
             <input type="hidden" name="texttype" value="{{ texttype_code }}">
             <input type="hidden" name="target_langu" value="{{ langu_code }}">
             <button type="submit" class="btn btn-accent"><i class="ti ti-wand"></i> Hepsi İçin Taslak Oluştur
@@ -2638,18 +2645,19 @@ ISSUE_DETAIL_TEMPLATE = ("""
           {% if total_pages > 1 %}
             <div class="pager">
               <a class="btn btn-outline {{ 'disabled' if page <= 1 else '' }}"
-                 href="{{ url_for('issue_detail_view', category=category, detail=detail, q=q, page=page-1) if page > 1 else '#' }}">‹ Önceki</a>
+                 href="{{ url_for('issue_detail_view', category=category, detail=detail, q=q, open=back_open, page=page-1) if page > 1 else '#' }}">‹ Önceki</a>
               <form method="get" action="{{ url_for('issue_detail_view') }}" class="pager-jump">
                 <input type="hidden" name="category" value="{{ category }}">
                 <input type="hidden" name="detail" value="{{ detail }}">
                 <input type="hidden" name="q" value="{{ q }}">
+                <input type="hidden" name="open" value="{{ back_open }}">
                 <span>Sayfa</span>
                 <input type="number" name="page" value="{{ page }}" min="1" max="{{ total_pages }}">
                 <span>/ {{ total_pages }}</span>
                 <button type="submit" class="btn btn-outline">Git</button>
               </form>
               <a class="btn btn-outline {{ 'disabled' if page >= total_pages else '' }}"
-                 href="{{ url_for('issue_detail_view', category=category, detail=detail, q=q, page=page+1) if page < total_pages else '#' }}">Sonraki ›</a>
+                 href="{{ url_for('issue_detail_view', category=category, detail=detail, q=q, open=back_open, page=page+1) if page < total_pages else '#' }}">Sonraki ›</a>
             </div>
           {% endif %}
         {% else %}
@@ -2703,7 +2711,7 @@ ISSUE_TREE_TEMPLATE = ("""
               {% for tt in ALL_TEXTTYPES %}
                 {% set cell = grp.cells_by_texttype.get(tt) %}
                 {% if cell %}
-                  <a href="{{ url_for('issue_detail_view', category=cell.category, detail=cell.detail) }}" class="lang-matrix-cell has-value">{{ cell.count }}</a>
+                  <a href="{{ url_for('issue_detail_view', category=cell.category, detail=cell.detail, open=open_category) }}" class="lang-matrix-cell has-value">{{ cell.count }}</a>
                 {% else %}
                   <div class="lang-matrix-cell empty">—</div>
                 {% endif %}
@@ -2720,7 +2728,7 @@ ISSUE_TREE_TEMPLATE = ("""
             <h3 class="issue-category-title"><i class="ti ti-language"></i> {{ grp.language }} <span class="badge neutral" style="margin-left:8px;">{{ grp.total }}</span></h3>
             <div class="row-list">
               {% for cell in grp.cells %}
-                <a class="row-card" href="{{ url_for('issue_detail_view', category=cell.category, detail=cell.detail) }}">
+                <a class="row-card" href="{{ url_for('issue_detail_view', category=cell.category, detail=cell.detail, open=open_category) }}">
                   <span class="row-main"><span class="row-material"><i class="ti ti-file-description"></i> {{ cell.texttype_label }}</span></span>
                   <span class="badge neutral">{{ cell.count }}</span>
                   <i class="ti ti-chevron-right row-chevron"></i>
@@ -2738,7 +2746,7 @@ ISSUE_TREE_TEMPLATE = ("""
             <h3 class="issue-category-title"><i class="ti ti-folder tool-icon"></i> {{ cat.category }} <span class="badge neutral" style="margin-left:8px;">{{ cat.count }}</span></h3>
             <div class="row-list">
               {% for det in cat.details %}
-                <a class="row-card" href="{{ url_for('issue_detail_view', category=cat.category, detail=det.detail) }}">
+                <a class="row-card" href="{{ url_for('issue_detail_view', category=cat.category, detail=det.detail, open=open_category) }}">
                   <span class="row-main"><span class="row-material"><i class="ti ti-file-description"></i> {{ det.detail }}</span></span>
                   <span class="badge neutral">{{ det.count }}</span>
                   <i class="ti ti-chevron-right row-chevron"></i>
@@ -2777,7 +2785,7 @@ BULK_TRANSLATE_TEMPLATE = ("""
     {% endif %}
 
     <div class="card">
-      <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
+      <a class="btn btn-outline" href="{{ url_for('issue_tree', open=back_open) if back_open else url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
       <h2 class="section-heading"><i class="ti ti-wand"></i> {{ texttype_label }} — {{ langu_label }} Toplu Çeviri Taslağı</h2>
       <p class="section-sub">
         AI her malzeme için Türkçe (referans) açıklamadan bir taslak üretti. Aşağıda gözden geçirip
@@ -2796,6 +2804,7 @@ BULK_TRANSLATE_TEMPLATE = ("""
         <form method="post" action="{{ url_for('issue_bulk_apply') }}">
           <input type="hidden" name="texttype" value="{{ texttype }}">
           <input type="hidden" name="target_langu" value="{{ target_langu }}">
+          <input type="hidden" name="open" value="{{ back_open }}">
           <div class="desc-grid">
             {% for d in drafts %}
               <div class="desc-tile">
@@ -2833,7 +2842,7 @@ BULK_APPLY_RESULT_TEMPLATE = ("""
 """ + HEADER_BLOCK + """
 
     <div class="card">
-      <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
+      <a class="btn btn-outline" href="{{ url_for('issue_tree', open=back_open) if back_open else url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
       <h2 class="section-heading"><i class="ti ti-database-check"></i> {{ texttype_label }} — {{ langu_label }} Toplu Yazma Sonucu</h2>
 
       {% if results %}
@@ -2920,6 +2929,7 @@ def issue_bulk_generate():
     category = request.form.get("category", "")
     detail = request.form.get("detail", "")
     q = (request.form.get("q") or "").strip()
+    back_open = request.form.get("open") or ""
     texttype_label = TEXTTYPE_LABELS.get(texttype, texttype)
     langu_label = LANGUAGE_LABELS.get(target_langu, target_langu)
 
@@ -2966,6 +2976,7 @@ def issue_bulk_generate():
         BULK_TRANSLATE_TEMPLATE, header_subtitle="Toplu çeviri taslağı - gözden geçirip onaylayın",
         texttype=texttype, target_langu=target_langu, texttype_label=texttype_label, langu_label=langu_label,
         drafts=drafts, skipped=skipped, error=error, allow_write_back=settings.allow_write_back,
+        back_open=back_open,
     )
 
 
@@ -2982,6 +2993,7 @@ def issue_bulk_apply():
     if texttype not in ALL_TEXTTYPES:
         texttype = "B"
     target_langu = request.form.get("target_langu", "")
+    back_open = request.form.get("open") or ""
     texttype_label = TEXTTYPE_LABELS.get(texttype, texttype)
     langu_label = LANGUAGE_LABELS.get(target_langu, target_langu)
 
@@ -3011,6 +3023,7 @@ def issue_bulk_apply():
     return render_template_string(
         BULK_APPLY_RESULT_TEMPLATE, header_subtitle="Toplu yazma sonucu",
         texttype_label=texttype_label, langu_label=langu_label, results=results, errors=errors,
+        back_open=back_open,
     )
 
 
@@ -3027,6 +3040,7 @@ def issue_detail_view():
     category = request.args.get("category", "")
     detail = request.args.get("detail", "")
     q = (request.args.get("q") or "").strip()
+    back_open = request.args.get("open") or ""
     try:
         page = max(1, int(request.args.get("page", "1") or "1"))
     except ValueError:
@@ -3052,7 +3066,7 @@ def issue_detail_view():
     return render_template_string(
         ISSUE_DETAIL_TEMPLATE,
         header_subtitle=f"{category} — {detail}" if found else "Eksiklik bulunamadı",
-        category=category, detail=detail, q=q, found=found,
+        category=category, detail=detail, q=q, found=found, back_open=back_open,
         total=total, total_all=total_all, page=page, total_pages=total_pages,
         page_size=ISSUE_DETAIL_PAGE_SIZE, page_materials=page_materials,
         texttype_code=det_node.get("texttype_code") if det_node else None,
