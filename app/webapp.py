@@ -278,6 +278,10 @@ a:hover { text-decoration: underline; }
 
 .notice { background: var(--warn-bg); border: 1px solid #f0d9a8; color: #7a4e0b; padding: 14px 18px; border-radius: 10px; font-size: 0.92rem; }
 
+.info-box { background: #eef3fa; border: 1px solid #cfdcee; color: #2c4a6e; padding: 12px 16px; border-radius: 10px; font-size: 0.85rem; line-height: 1.5; margin-top: 10px; }
+.info-box strong { color: var(--brand); }
+.info-box.small-top { margin-top: 0; margin-bottom: 12px; }
+
 /* --- Sekmeler (tabs) --- */
 .tab-input { position: absolute; opacity: 0; pointer-events: none; }
 .tab-bar { display: flex; gap: 4px; margin-bottom: 0; flex-wrap: wrap; }
@@ -750,6 +754,9 @@ DASHBOARD_TEMPLATE = ("""
       <div class="card">
         <h2 class="section-heading"><i class="ti ti-database-search"></i> Genel Sorgu Asistanı</h2>
         <p class="section-sub">Malzeme kalite skorları, tedarikçi (IASMATVENDORS) ve depo (IASMATSTOCK) verilerinde doğal dilde arama yapar — yalnızca önceden tanımlı (whitelist'li) tablo/kolonları kullanır.</p>
+        <div class="info-box">
+          ℹ️ <strong>Sadece TAM eşleşme sorguları için</strong> (örn. "9230.1.000367 malzemesinin depo kayıtlarını göster", "X tedarikçisine ait malzemeler"). "60'tan az", "yüksek/düşük" gibi eşik/aralık ifadeleri burada <strong>çalışmaz</strong> — skor aralığı, mükerrer risk gibi eşik bazlı aramalar için <strong>"Arama &amp; Filtre"</strong> sekmesindeki "Doğal Dilde Ara"yı kullanın.
+        </div>
         {% if allow_live_ai %}
           <form class="nl-form" method="post" action="{{ url_for('nl_query_route') }}"
                 onsubmit="var b=this.querySelector('button'); b.disabled=true; b.innerHTML='🤖 Sorgu çalıştırılıyor...';">
