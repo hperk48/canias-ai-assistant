@@ -548,6 +548,9 @@ HEADER_BLOCK = """
         function close() { overlay.classList.remove('open'); pendingForm = null; }
         document.getElementById('confirm-cancel').addEventListener('click', close);
         overlay.addEventListener('click', function (e) { if (e.target === overlay) close(); });
+        document.addEventListener('keydown', function (e) {
+          if (e.key === 'Escape' && overlay.classList.contains('open')) close();
+        });
         document.getElementById('confirm-ok').addEventListener('click', function () {
           var form = pendingForm;
           overlay.classList.remove('open');
@@ -717,17 +720,6 @@ DASHBOARD_TEMPLATE = ("""
         </details>
       </div>
 
-      <div class="card">
-        <h2 class="section-heading"><i class="ti ti-filter"></i> Malzeme Grubuna Göre Listele</h2>
-        <form class="filter-row" method="get" action="{{ url_for('dashboard') }}">
-          <span class="filter-label">Malzeme grubu</span>
-          <input type="text" name="matgrp" list="matgrp-options" class="matgrp-input" placeholder="Kod yazın veya seçin (örn. DRK0101)" value="{{ matgrp_selected or '' }}" autocomplete="off">
-          <datalist id="matgrp-options">
-            {% for g in matgrp_options %}<option value="{{ g }}">{% endfor %}
-          </datalist>
-          <button type="submit" class="btn btn-dark">Filtrele</button>
-        </form>
-      </div>
     </div>
 
     <div class="tab-panel" id="panel-ai">
@@ -818,6 +810,9 @@ DASHBOARD_TEMPLATE = ("""
           <div class="struct-filter-grid">
             <label>Malzeme grubu
               <input type="text" name="matgrp" list="matgrp-options" placeholder="Kod yazın veya seçin" value="{{ filters.matgrp or '' }}" autocomplete="off">
+              <datalist id="matgrp-options">
+                {% for g in matgrp_options %}<option value="{{ g }}">{% endfor %}
+              </datalist>
             </label>
             <label>Min. Overall skor
               <input type="number" name="min_overall" min="0" max="100" placeholder="örn. 0" value="{{ filters.min_overall if filters.min_overall is not none else '' }}">
