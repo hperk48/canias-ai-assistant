@@ -433,6 +433,12 @@ table.data-table th { color: var(--muted); font-weight: 700; text-transform: upp
 table.data-table td { font-variant-numeric: tabular-nums; }
 table.data-table tr:hover td { background: var(--surface-alt); }
 .table-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: 10px; margin-top: 12px; margin-bottom: 18px; }
+.pager { display: flex; align-items: center; justify-content: center; gap: 10px; margin-top: 16px; flex-wrap: wrap; }
+.pager .btn.disabled { opacity: 0.4; pointer-events: none; }
+.pager-jump { display: flex; align-items: center; gap: 6px; font-size: 0.85rem; color: var(--muted); }
+.pager-jump input[type="number"] { width: 64px; padding: 6px 8px; border: 1.5px solid var(--border); border-radius: 8px; background: var(--surface-alt); color: var(--ink); font-family: inherit; font-size: 0.85rem; }
+.search-inline { display: flex; gap: 8px; margin: 12px 0 16px; }
+.search-inline input[type="text"] { flex: 1; padding: 10px 14px; border: 1.5px solid var(--border); border-radius: 10px; background: var(--surface-alt); color: var(--ink); font-family: inherit; font-size: 0.9rem; }
 .lang-report-form { display: inline-flex; gap: 0; }
 .lang-select {
   height: 42px; padding: 0 10px; border: 1.5px solid var(--border); border-right: none;
@@ -711,7 +717,8 @@ DASHBOARD_TEMPLATE = ("""
         <h2 class="section-heading"><i class="ti ti-database-search"></i> Genel Sorgu Asistanı</h2>
         <p class="section-sub">Malzeme kalite skorları, tedarikçi (IASMATVENDORS) ve depo (IASMATSTOCK) verilerinde doğal dilde arama yapar — yalnızca önceden tanımlı (whitelist'li) tablo/kolonları kullanır.</p>
         {% if allow_live_ai %}
-          <form class="nl-form" method="post" action="{{ url_for('nl_query_route') }}">
+          <form class="nl-form" method="post" action="{{ url_for('nl_query_route') }}"
+                onsubmit="var b=this.querySelector('button'); b.disabled=true; b.innerHTML='🤖 Sorgu çalıştırılıyor...';">
             <input type="text" name="query" placeholder='örn. "9230.1.000367 malzemesinin depo kayıtlarını göster"' value="{{ nl_query_text or '' }}">
             <button type="submit" class="btn btn-outline"><i class="ti ti-message-chatbot"></i> Sorguyu Çalıştır</button>
           </form>
@@ -743,7 +750,8 @@ DASHBOARD_TEMPLATE = ("""
         <h2 class="section-heading"><i class="ti ti-message-chatbot"></i> Doğal Dilde Ara</h2>
         <p class="section-sub">Sorguyu yapılandırılmış bir filtreye çevirir (malzeme grubu, skor aralığı, mükerrer risk, tarih vb.).</p>
         {% if allow_live_ai %}
-          <form class="nl-form" method="post" action="{{ url_for('nl_search') }}">
+          <form class="nl-form" method="post" action="{{ url_for('nl_search') }}"
+                onsubmit="var b=this.querySelector('button'); b.disabled=true; b.innerHTML='🤖 Aranıyor...';">
             <input type="text" name="query" placeholder="örn. &quot;EN açıklaması olmayan UR01 malzemeleri göster&quot;" value="{{ nl_query or '' }}">
             <button type="submit" class="btn btn-outline"><i class="ti ti-message-chatbot"></i> Ara</button>
           </form>
@@ -763,7 +771,8 @@ DASHBOARD_TEMPLATE = ("""
         <div class="card">
           <h2 class="section-heading"><i class="ti ti-filter"></i> Filtre / Sorgu Sonuçları</h2>
           <p class="section-sub">
-            {% if nl_query %}"{{ nl_query }}" için {% endif %}{{ filtered|length }} sonuç (en fazla {{ filter_limit }} gösterilir)
+            {% if nl_query %}"{{ nl_query }}" için {% endif %}{{ filter_total }} sonuç
+            {% if filter_total_pages > 1 %} — sayfa {{ filter_page }} / {{ filter_total_pages }} ({{ filter_limit }}/sayfa){% endif %}
           </p>
           {% if filtered %}
             <div class="table-scroll">
@@ -780,6 +789,21 @@ DASHBOARD_TEMPLATE = ("""
                 </tbody>
               </table>
             </div>
+            {% if filter_total_pages > 1 %}
+              <div class="pager">
+                <a class="btn btn-outline {{ 'disabled' if filter_page <= 1 else '' }}"
+                   href="{{ url_for('dashboard', fpage=filter_page-1, **filter_args_with_page) if filter_page > 1 else '#' }}">‹ Önceki</a>
+                <form method="get" action="{{ url_for('dashboard') }}" class="pager-jump">
+                  {% for k, v in filter_args_with_page.items() %}<input type="hidden" name="{{ k }}" value="{{ v }}">{% endfor %}
+                  <span>Sayfa</span>
+                  <input type="number" name="fpage" value="{{ filter_page }}" min="1" max="{{ filter_total_pages }}">
+                  <span>/ {{ filter_total_pages }}</span>
+                  <button type="submit" class="btn btn-outline">Git</button>
+                </form>
+                <a class="btn btn-outline {{ 'disabled' if filter_page >= filter_total_pages else '' }}"
+                   href="{{ url_for('dashboard', fpage=filter_page+1, **filter_args_with_page) if filter_page < filter_total_pages else '#' }}">Sonraki ›</a>
+              </div>
+            {% endif %}
           {% else %}
             <p class="section-sub">Bu filtreye uyan kayıt bulunamadı.</p>
           {% endif %}
@@ -1474,11 +1498,22 @@ def fetch_quality_row(material: str) -> dict | None:
 
 def fetch_extremes(order: str, limit: int = DASHBOARD_LIMIT) -> list[dict]:
     """order Python icinde sabit ('ASC'/'DESC') olarak cagrilir, kullanici girdisinden
-    gelmez - bu yuzden dogrudan sorguya gomulmesi guvenlidir."""
+    gelmez - bu yuzden dogrudan sorguya gomulmesi guvenlidir.
+
+    DIKKAT (canli testte gozlemlendi): eskiden SELECT * kullaniliyordu - bu,
+    build_summary_row()'un HIC ihtiyaci olmadigi 3 buyuk JSON metin kolonunu
+    (descriptions_json/extras_json/descriptions_by_texttype_json, satir
+    basina KB mertebesinde) da diske okutup aktariyordu. SQLite satirlari
+    TEK PARCA halinde sakladigi icin (sutun bazli degil), sadece "overall"
+    sirlanirken bile bu buyuk kolonlar disk'ten okunuyordu. Artik SADECE
+    build_summary_row()'un kullandigi kolonlar seciliyor - bu, idx_light_cols
+    KAPSAYICI indeksiyle (bkz. ensure_local_store) birlikte, sorgunun ana
+    tabloya hic dokunmadan, cok daha kucuk indeksten cevaplanmasini saglar."""
     direction = "ASC" if order == "ASC" else "DESC"
     with _local_connection() as conn:
         rows = conn.execute(
-            f"SELECT * FROM mat_quality_scores ORDER BY overall {direction} LIMIT ?",
+            "SELECT material, completeness, translation, duplicate_risk, overall, flagged_issues "
+            f"FROM mat_quality_scores ORDER BY overall {direction} LIMIT ?",
             (limit,),
         ).fetchall()
     return [_row_to_quality_dict(r) for r in rows]
@@ -1595,10 +1630,7 @@ def filters_to_url_args(filters: dict) -> dict:
     return args
 
 
-def fetch_filtered(filters: dict, limit: int | None = FILTER_RESULT_LIMIT) -> list[dict]:
-    """MATGRP ve CREATEDAT quality_analysis.py tarafindan skor hesaplanirken zaten
-    yerel dosyaya (matgrp, created_at kolonlari) kaydedildigi icin, filtreleme de
-    (matgrp dahil) hicbir zaman Oracle'a gitmez - tamamen yerel SQLite sorgusu."""
+def _filter_where_clause(filters: dict) -> tuple[str, list]:
     conditions = []
     params: list = []
 
@@ -1627,15 +1659,40 @@ def fetch_filtered(filters: dict, limit: int | None = FILTER_RESULT_LIMIT) -> li
         params.append("%Türkçe açıklaması eksik%")
 
     where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
-    limit_clause = "LIMIT ?" if limit else ""
+    return where, params
+
+
+def fetch_filtered(filters: dict, limit: int | None = FILTER_RESULT_LIMIT, offset: int = 0) -> list[dict]:
+    """MATGRP ve CREATEDAT quality_analysis.py tarafindan skor hesaplanirken zaten
+    yerel dosyaya (matgrp, created_at kolonlari) kaydedildigi icin, filtreleme de
+    (matgrp dahil) hicbir zaman Oracle'a gitmez - tamamen yerel SQLite sorgusu.
+
+    DIKKAT (canli testte gozlemlendi, fetch_extremes'teki ayni bulgu): eskiden
+    SELECT * kullaniliyordu - sadece bu fonksiyonun gerceklten ihtiyaci olan
+    kolonlar seciliyor, boylece buyuk JSON kolonlarina (descriptions_json vb.)
+    hic dokunulmuyor."""
+    where, params = _filter_where_clause(filters)
+    limit_clause = "LIMIT ? OFFSET ?" if limit else ""
     query_params = list(params)
     if limit:
-        query_params.append(limit)
+        query_params.extend([limit, offset])
 
-    query = f"SELECT * FROM mat_quality_scores {where} ORDER BY overall ASC {limit_clause}"
+    query = (
+        "SELECT material, completeness, translation, duplicate_risk, overall, flagged_issues "
+        f"FROM mat_quality_scores {where} ORDER BY overall ASC {limit_clause}"
+    )
     with _local_connection() as conn:
         rows = conn.execute(query, query_params).fetchall()
     return [_row_to_quality_dict(r) for r in rows]
+
+
+def fetch_filtered_count(filters: dict) -> int:
+    """fetch_filtered() ile AYNI WHERE kosulunu kullanir, ama sadece toplam
+    satir sayisini doner - sayfalama (toplam sayfa sayisi) icin gerekli."""
+    where, params = _filter_where_clause(filters)
+    with _local_connection() as conn:
+        row = conn.execute(f"SELECT COUNT(*) AS cnt FROM mat_quality_scores {where}", params).fetchone()
+    return row["cnt"] if row else 0
 
 
 def fetch_material_descriptions(material_no: str) -> dict:
@@ -2147,16 +2204,51 @@ def _build_dashboard_context(args) -> dict:
     nl_query = args.get("nl_query")
     nl_error = args.get("nl_error") == "1"
     nl_disabled = args.get("nl_disabled") == "1"
-
     try:
-        stats = fetch_dashboard_stats()
-        worst = [build_summary_row(r) for r in fetch_extremes("ASC")]
-        best = [build_summary_row(r) for r in fetch_extremes("DESC")]
-        matgrp_options = fetch_matgrp_options()
+        filter_page = max(1, int(args.get("fpage", "1") or "1"))
+    except ValueError:
+        filter_page = 1
+    filter_total = 0
+    filter_total_pages = 1
+
+    # DIKKAT (canli testte gozlemlendi - "Panele Dön" ile her donuste ~2.4s):
+    # asagidaki 6 sorgunun HEPSI birbirinden BAGIMSIZ, yerel SQLite'tan (WAL
+    # modunda, bkz. _local_connection) okuma yapiyor - eskiden sirayla
+    # calistirilinca sureler toplaniyordu. WAL modu coklu okuyucuyu ayni anda
+    # DESTEKLEDIGI icin (bkz. app/quality_analysis.py fetch_extra_signals'daki
+    # ayni desen), bunlari ThreadPoolExecutor ile PARALEL calistirmak guvenli
+    # ve dogru - toplam sure artik en YAVAS tek sorgunun suresine yaklasir,
+    # hepsinin TOPLAMINA degil.
+    try:
+        tasks = {
+            "stats": fetch_dashboard_stats,
+            "worst": lambda: [build_summary_row(r) for r in fetch_extremes("ASC")],
+            "best": lambda: [build_summary_row(r) for r in fetch_extremes("DESC")],
+            "matgrp_options": fetch_matgrp_options,
+            "flagged_count": count_flagged_materials,
+            "top_categories": top_issue_categories,
+        }
         if has_active_filters(filters):
-            filtered = [build_summary_row(r) for r in fetch_filtered(filters)]
-        flagged_count = count_flagged_materials()
-        top_categories = top_issue_categories()
+            offset = (filter_page - 1) * FILTER_RESULT_LIMIT
+            tasks["filtered"] = lambda: [
+                build_summary_row(r) for r in fetch_filtered(filters, limit=FILTER_RESULT_LIMIT, offset=offset)
+            ]
+            tasks["filter_total"] = lambda: fetch_filtered_count(filters)
+        results: dict = {}
+        with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+            future_to_key = {executor.submit(fn): key for key, fn in tasks.items()}
+            for future in as_completed(future_to_key):
+                results[future_to_key[future]] = future.result()
+        stats = results["stats"]
+        worst = results["worst"]
+        best = results["best"]
+        matgrp_options = results["matgrp_options"]
+        flagged_count = results["flagged_count"]
+        top_categories = results["top_categories"]
+        filtered = results.get("filtered", filtered)
+        filter_total = results.get("filter_total", 0)
+        filter_total_pages = max(1, math.ceil(filter_total / FILTER_RESULT_LIMIT))
+        filter_page = min(filter_page, filter_total_pages)
     except Exception as exc:
         error = (
             f"Veriler okunamadı ({exc}). Önce 'python -m app.quality_analysis' "
@@ -2177,7 +2269,11 @@ def _build_dashboard_context(args) -> dict:
         "has_filters": has_active_filters(filters),
         "filtered": filtered,
         "filter_limit": FILTER_RESULT_LIMIT,
+        "filter_total": filter_total,
+        "filter_page": filter_page,
+        "filter_total_pages": filter_total_pages,
         "filter_args": filters_to_url_args(filters),
+        "filter_args_with_page": {**filters_to_url_args(filters), **({"nl_query": nl_query} if nl_query else {})},
         "nl_query": nl_query,
         "nl_error": nl_error,
         "nl_disabled": nl_disabled,
@@ -2308,7 +2404,7 @@ def _normalize_issue_detail(issue: str) -> str:
 _build_issue_tree_cache: dict = {"key": None, "value": None}
 
 
-def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
+def build_issue_tree() -> tuple[list[dict], int]:
     """Yerel SQLite'taki (mat_quality_scores) TUM malzemelerin flagged_issues
     metnini okuyup, her bir ayrı tespiti iki seviyeli bir ağaca gruplar:
     KATEGORİ (orn. 'Temel açıklama', 'Barkod') -> DETAY (spesifik tespit,
@@ -2323,18 +2419,28 @@ def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
     (material, overall, flagged_issues) tek seferde okur - küçük/orta
     ölçekte sorun değil, ama çok büyük veri setlerinde bellek/süre açısından
     yeniden değerlendirilmelidir (örn. sayfalama veya önceden hesaplanmış
-    bir özet tablosu). Her detay düğümündeki malzeme listesi de
-    limit_per_detail ile sınırlanır (sayfanın şişmesini önlemek için).
+    bir özet tablosu).
+
+    DIKKAT (kullanici istegi - "hepsi listelensin ama sekme sekme"): eskiden
+    her detay dugumundeki malzeme listesi limit_per_detail (300) ile
+    KESILIYORDU - "Temel açıklama - İtalyanca eksik" gibi 106K+ malzemeli
+    bir detay icin bu, kullaniciya sadece ilk 300'u gosteriyordu. Artik HIC
+    bir kesme YOK - her detay dugumu KENDI TUM malzeme listesini tasir.
+    Bu, /eksiklikler sayfasinda degil, /eksiklikler/detay sayfasinda (bkz.
+    issue_detail_view route'u) arama+sayfalama ile GOSTERILECEGI icin
+    guvenlidir - malzeme listesi bellekte (onbellekte) tam tutulur, ama HTML
+    olarak TEK seferde asla tam basilmaz (sayfa basina 50 malzeme).
 
     Döner: (categories, total_flagged_materials) - categories sayıca azalan
-    sırada [{"category", "count", "details": [{"detail","count","materials","truncated"}]}].
+    sırada [{"category", "count", "details": [{"detail","count","materials"}]}]
+    - "materials" HER ZAMAN o detayin TUM malzemelerini icerir.
 
     Sonuc bir surec-ici onbellekte tutulur (bkz. _local_store_fingerprint,
     top_issue_categories() ile ayni desen) - /eksiklikler sayfasi 107K
     olcekte HER yuklemede bu fonksiyonu cagirdigi icin (genel saglik
     taramasinda olculdu: ~4-5s), onbellekleme veri degismedigi surece bu
     maliyeti ucuz bir COUNT(*) sorgusuna indirir."""
-    cache_key = (_local_store_fingerprint(), limit_per_detail)
+    cache_key = _local_store_fingerprint()
     if _build_issue_tree_cache["key"] == cache_key:
         return _build_issue_tree_cache["value"]
 
@@ -2367,8 +2473,7 @@ def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
             det_node = cat_node["details"].setdefault(detail, {"count": 0, "materials": []})
             cat_node["count"] += 1
             det_node["count"] += 1
-            if len(det_node["materials"]) < limit_per_detail:
-                det_node["materials"].append({"material": row["material"], "overall": row["overall"]})
+            det_node["materials"].append({"material": row["material"], "overall": row["overall"]})
 
     categories = []
     for category, cat_node in sorted(tree.items(), key=lambda kv: kv[1]["count"], reverse=True):
@@ -2387,7 +2492,6 @@ def build_issue_tree(limit_per_detail: int = 300) -> tuple[list[dict], int]:
                 langu_code = _LANGUAGE_LABEL_TO_CODE.get(lang_label)
             details.append({
                 "detail": detail, "count": det_node["count"], "materials": det_node["materials"],
-                "truncated": det_node["count"] > len(det_node["materials"]),
                 "texttype_code": texttype_code, "langu_code": langu_code,
                 "bulk_translatable": bool(texttype_code and langu_code),
             })
@@ -2428,7 +2532,10 @@ def split_language_matrix(categories: list[dict]) -> tuple[list[dict], list[dict
             language_groups_map.setdefault(lang_label, []).append({
                 "texttype_label": texttype_label, "texttype_code": det["texttype_code"],
                 "langu_code": det["langu_code"], "count": det["count"],
-                "materials": det["materials"], "truncated": det["truncated"],
+                # category/detail: issue_detail_view() route'unun build_issue_tree()
+                # icindeki dugumu tekrar bulabilmesi icin AYNEN tasinir (bkz. o
+                # route'un _lookup_issue_detail cagrisi).
+                "category": texttype_label, "detail": det["detail"],
             })
 
         if non_bulk_details:
@@ -2448,6 +2555,112 @@ def split_language_matrix(categories: list[dict]) -> tuple[list[dict], list[dict
     language_groups.sort(key=lambda g: g["total"], reverse=True)
 
     return language_groups, other_categories
+
+
+def _lookup_issue_detail(category: str, detail: str) -> dict | None:
+    """build_issue_tree()'nin (onbellekli) tam agacinda tek bir (category,
+    detail) dugumunu bulur - /eksiklikler/detay sayfasinin (bkz.
+    issue_detail_view) ve toplu taslak uretiminin (bkz. issue_bulk_generate)
+    ortak veri kaynagi. build_issue_tree() zaten onbellekli oldugu icin bu
+    fonksiyon EK bir maliyet getirmez (veri degismedigi surece)."""
+    categories, _total = build_issue_tree()
+    for cat in categories:
+        if cat["category"] != category:
+            continue
+        for det in cat["details"]:
+            if det["detail"] == detail:
+                return det
+    return None
+
+
+ISSUE_DETAIL_PAGE_SIZE = 50
+
+
+ISSUE_DETAIL_TEMPLATE = ("""
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{ category }} · {{ detail }} · Canias AI Malzeme Kartı Kalite Asistanı</title>
+  __STYLE__
+</head>
+<body>
+  <div class="wrap">
+""" + HEADER_BLOCK + """
+
+    <div class="card">
+      <a class="btn btn-outline" href="{{ url_for('issue_tree') }}" style="margin-bottom:14px; display:inline-flex;"><i class="ti ti-arrow-left"></i> Eksikliklere Dön</a>
+
+      {% if not found %}
+        <p class="notice">⚠ Bu eksiklik türü bulunamadı (veri değişmiş olabilir, listeye geri dönüp tekrar deneyin).</p>
+      {% else %}
+        <h2 class="section-heading"><i class="ti ti-file-description"></i> {{ category }} — {{ detail }}</h2>
+        <p class="section-sub">
+          {% if q %}"{{ q }}" için {{ total }} sonuç ({{ total_all }} malzemenin içinde)
+          {% else %}Toplam {{ total }} malzeme{% endif %}
+          {% if total_pages > 1 %} — sayfa {{ page }} / {{ total_pages }} ({{ page_size }}/sayfa){% endif %}
+        </p>
+
+        <form method="get" action="{{ url_for('issue_detail_view') }}" class="search-inline">
+          <input type="hidden" name="category" value="{{ category }}">
+          <input type="hidden" name="detail" value="{{ detail }}">
+          <input type="text" name="q" value="{{ q }}" placeholder="Malzeme numarasında ara (örn. 501)">
+          <button type="submit" class="btn btn-outline"><i class="ti ti-search"></i> Ara</button>
+          {% if q %}<a class="btn btn-outline" href="{{ url_for('issue_detail_view', category=category, detail=detail) }}">Temizle</a>{% endif %}
+        </form>
+
+        {% if bulk_translatable and allow_live_ai and total > 0 %}
+          <form method="post" action="{{ url_for('issue_bulk_generate') }}" style="margin-bottom:14px;">
+            <input type="hidden" name="category" value="{{ category }}">
+            <input type="hidden" name="detail" value="{{ detail }}">
+            <input type="hidden" name="q" value="{{ q }}">
+            <input type="hidden" name="texttype" value="{{ texttype_code }}">
+            <input type="hidden" name="target_langu" value="{{ langu_code }}">
+            <button type="submit" class="btn btn-accent"><i class="ti ti-wand"></i> Hepsi İçin Taslak Oluştur
+              ({{ total }} malzeme{% if total > bulk_cap %}, ilk {{ bulk_cap }} tanesi{% endif %})</button>
+          </form>
+          {% if total > bulk_cap %}
+            <p class="hint" style="margin-top:-8px; margin-bottom:14px;">Tek seferde en fazla {{ bulk_cap }} malzeme için taslak üretilir (AI üretimi malzeme başına birkaç saniye sürer) — daha dar bir arama ile bölerek ilerleyebilirsiniz.</p>
+          {% endif %}
+        {% endif %}
+
+        {% if page_materials %}
+          <div class="row-list">
+            {% for m in page_materials %}
+              <a class="row-card" href="{{ url_for('material_detail', material_no=m.material) }}">
+                <span class="row-score badge neutral">{{ (m.overall|round|int) if m.overall is not none else '—' }}</span>
+                <span class="row-main"><span class="row-material">{{ m.material }}</span></span>
+                <i class="ti ti-chevron-right row-chevron"></i>
+              </a>
+            {% endfor %}
+          </div>
+          {% if total_pages > 1 %}
+            <div class="pager">
+              <a class="btn btn-outline {{ 'disabled' if page <= 1 else '' }}"
+                 href="{{ url_for('issue_detail_view', category=category, detail=detail, q=q, page=page-1) if page > 1 else '#' }}">‹ Önceki</a>
+              <form method="get" action="{{ url_for('issue_detail_view') }}" class="pager-jump">
+                <input type="hidden" name="category" value="{{ category }}">
+                <input type="hidden" name="detail" value="{{ detail }}">
+                <input type="hidden" name="q" value="{{ q }}">
+                <span>Sayfa</span>
+                <input type="number" name="page" value="{{ page }}" min="1" max="{{ total_pages }}">
+                <span>/ {{ total_pages }}</span>
+                <button type="submit" class="btn btn-outline">Git</button>
+              </form>
+              <a class="btn btn-outline {{ 'disabled' if page >= total_pages else '' }}"
+                 href="{{ url_for('issue_detail_view', category=category, detail=detail, q=q, page=page+1) if page < total_pages else '#' }}">Sonraki ›</a>
+            </div>
+          {% endif %}
+        {% else %}
+          <p class="no-issues">{% if q %}"{{ q }}" ile eşleşen malzeme yok.{% else %}✅ Malzeme yok.{% endif %}</p>
+        {% endif %}
+      {% endif %}
+    </div>
+  </div>
+</body>
+</html>
+""").replace("__STYLE__", BASE_HEAD)
 
 
 ISSUE_TREE_TEMPLATE = ("""
@@ -2478,7 +2691,7 @@ ISSUE_TREE_TEMPLATE = ("""
 
       {% if show_matrix and language_groups %}
         <p class="section-title">Dil Eksiklikleri — Metin Türüne Göre</p>
-        <p class="section-sub">Bir sayıya tıklayınca ilgili satıra atlar. Aşağıda her satırı ayrı ayrı açıp malzemeleri görebilir, "Hepsi İçin Taslak Oluştur" ile toplu tamamlayabilirsiniz.</p>
+        <p class="section-sub">Bir sayıya veya satıra tıklayınca o eksikliğin tüm malzemelerini (arama + sayfalama ile) gösteren ayrı bir sayfa açılır; orada "Hepsi İçin Taslak Oluştur" ile toplu tamamlayabilirsiniz.</p>
         <div class="lang-matrix">
           <div class="lang-matrix-header">
             <div>Dil</div>
@@ -2490,7 +2703,7 @@ ISSUE_TREE_TEMPLATE = ("""
               {% for tt in ALL_TEXTTYPES %}
                 {% set cell = grp.cells_by_texttype.get(tt) %}
                 {% if cell %}
-                  <a href="#cell-{{ cell.langu_code }}-{{ cell.texttype_code }}" class="lang-matrix-cell has-value">{{ cell.count }}</a>
+                  <a href="{{ url_for('issue_detail_view', category=cell.category, detail=cell.detail) }}" class="lang-matrix-cell has-value">{{ cell.count }}</a>
                 {% else %}
                   <div class="lang-matrix-cell empty">—</div>
                 {% endif %}
@@ -2505,35 +2718,15 @@ ISSUE_TREE_TEMPLATE = ("""
         {% for grp in language_groups %}
           <div class="issue-category">
             <h3 class="issue-category-title"><i class="ti ti-language"></i> {{ grp.language }} <span class="badge neutral" style="margin-left:8px;">{{ grp.total }}</span></h3>
-            {% for cell in grp.cells %}
-              <details class="issue-detail" id="cell-{{ cell.langu_code }}-{{ cell.texttype_code }}">
-                <summary>
-                  <i class="ti ti-file-description"></i> {{ cell.texttype_label }} <span class="badge neutral" style="margin-left:auto;">{{ cell.count }}</span>
-                </summary>
-                <div style="padding:10px 12px;">
-                  {% if allow_live_ai %}
-                    <form method="post" action="{{ url_for('issue_bulk_generate') }}" style="margin-bottom:12px;">
-                      <input type="hidden" name="texttype" value="{{ cell.texttype_code }}">
-                      <input type="hidden" name="target_langu" value="{{ cell.langu_code }}">
-                      {% for m in cell.materials %}<input type="hidden" name="materials" value="{{ m.material }}">{% endfor %}
-                      <button type="submit" class="btn btn-accent"><i class="ti ti-wand"></i> Hepsi İçin Taslak Oluştur ({{ cell.materials|length }} malzeme)</button>
-                    </form>
-                  {% endif %}
-                  <div class="row-list">
-                    {% for m in cell.materials %}
-                      <a class="row-card" href="{{ url_for('material_detail', material_no=m.material) }}">
-                        <span class="row-score badge neutral">{{ (m.overall|round|int) if m.overall is not none else '—' }}</span>
-                        <span class="row-main"><span class="row-material">{{ m.material }}</span></span>
-                        <i class="ti ti-chevron-right row-chevron"></i>
-                      </a>
-                    {% endfor %}
-                  </div>
-                  {% if cell.truncated %}
-                    <p class="hint" style="margin-top:8px;">… ve {{ cell.count - cell.materials|length }} malzeme daha (ilk {{ cell.materials|length }} tanesi gösteriliyor, toplu taslak da sadece bu {{ cell.materials|length }} malzeme içindir).</p>
-                  {% endif %}
-                </div>
-              </details>
-            {% endfor %}
+            <div class="row-list">
+              {% for cell in grp.cells %}
+                <a class="row-card" href="{{ url_for('issue_detail_view', category=cell.category, detail=cell.detail) }}">
+                  <span class="row-main"><span class="row-material"><i class="ti ti-file-description"></i> {{ cell.texttype_label }}</span></span>
+                  <span class="badge neutral">{{ cell.count }}</span>
+                  <i class="ti ti-chevron-right row-chevron"></i>
+                </a>
+              {% endfor %}
+            </div>
           </div>
         {% endfor %}
       {% endif %}
@@ -2541,29 +2734,17 @@ ISSUE_TREE_TEMPLATE = ("""
       {% if other_categories %}
         <p class="section-title">Diğer Tespitler</p>
         {% for cat in other_categories %}
-          <div class="issue-category" id="cat-{{ cat.category|replace(' ', '_') }}">
+          <div class="issue-category">
             <h3 class="issue-category-title"><i class="ti ti-folder tool-icon"></i> {{ cat.category }} <span class="badge neutral" style="margin-left:8px;">{{ cat.count }}</span></h3>
-            {% for det in cat.details %}
-              <details class="issue-detail">
-                <summary>
-                  <i class="ti ti-file-description"></i> {{ det.detail }} <span class="badge neutral" style="margin-left:auto;">{{ det.count }}</span>
-                </summary>
-                <div style="padding:10px 12px;">
-                  <div class="row-list">
-                    {% for m in det.materials %}
-                      <a class="row-card" href="{{ url_for('material_detail', material_no=m.material) }}">
-                        <span class="row-score badge neutral">{{ (m.overall|round|int) if m.overall is not none else '—' }}</span>
-                        <span class="row-main"><span class="row-material">{{ m.material }}</span></span>
-                        <i class="ti ti-chevron-right row-chevron"></i>
-                      </a>
-                    {% endfor %}
-                  </div>
-                  {% if det.truncated %}
-                    <p class="hint" style="margin-top:8px;">… ve {{ det.count - det.materials|length }} malzeme daha (ilk {{ det.materials|length }} tanesi gösteriliyor).</p>
-                  {% endif %}
-                </div>
-              </details>
-            {% endfor %}
+            <div class="row-list">
+              {% for det in cat.details %}
+                <a class="row-card" href="{{ url_for('issue_detail_view', category=cat.category, detail=det.detail) }}">
+                  <span class="row-main"><span class="row-material"><i class="ti ti-file-description"></i> {{ det.detail }}</span></span>
+                  <span class="badge neutral">{{ det.count }}</span>
+                  <i class="ti ti-chevron-right row-chevron"></i>
+                </a>
+              {% endfor %}
+            </div>
           </div>
         {% endfor %}
       {% endif %}
@@ -2573,25 +2754,6 @@ ISSUE_TREE_TEMPLATE = ("""
       {% endif %}
     </div>
   </div>
-  <script>
-    // DIKKAT (canli testte gozlemlendi): .issue-detail:target > div { display:
-    // block !important; } CSS kurali <details> icin YETERLI DEGIL - kapali bir
-    // <details>'in ic icerigi tarayicinin kendi (author CSS'in ustune gecen)
-    // dahili render mekanizmasiyla gizleniyor, cocuk elemanin display'i
-    // zorlansa bile gorunmuyor. <details>'i gercekten acmanin TEK guvenilir
-    // yolu 'open' ozniteligini JS ile eklemek.
-    function openTargetDetails() {
-      var id = location.hash.slice(1);
-      if (!id) return;
-      var el = document.getElementById(id);
-      if (el && el.tagName === 'DETAILS') {
-        el.open = true;
-        el.scrollIntoView({block: 'start'});
-      }
-    }
-    window.addEventListener('hashchange', openTargetDetails);
-    openTargetDetails();
-  </script>
 </body>
 </html>
 """).replace("__STYLE__", BASE_HEAD)
@@ -2717,6 +2879,9 @@ def _generate_one_bulk_draft(
         return material_no, None
 
 
+ISSUE_BULK_GENERATE_CAP = 500
+
+
 @app.route("/eksiklikler/bulk-generate", methods=["POST"])
 def issue_bulk_generate():
     """'Hepsi İçin Taslak Oluştur' (kullanıcı isteği: işi kolaylaştırmak) -
@@ -2727,6 +2892,19 @@ def issue_bulk_generate():
     gösterilir. Onay/yazma adımı issue_bulk_apply()'dadır - tıpkı tekil
     material_generate_single_translation/material_apply_translation
     akışının aynısı, sadece N malzeme için TEK ekranda.
+
+    DIKKAT (kullanici istegi - arama sonucundaki TUM malzemeler icin taslak
+    uretilsin): eskiden form, HER malzeme icin ayrı bir gizli <input> alani
+    tasiyordu - binlerce malzeme icin bu ARTIK pratik degil (dev HTML,
+    yavaş gönderim). Bunun yerine SADECE category/detail/q (arama metni)
+    gonderilir; malzeme listesi burada, issue_detail_view() ile AYNI
+    _lookup_issue_detail() + arama mantigiyla SUNUCU tarafinda yeniden
+    kurulur - boylece kac malzeme oldugu HTML boyutunu etkilemez.
+
+    GUVENLIK LIMITI: arama cok genis bir kumeyle eslesirse (orn. bos arama,
+    106K+ malzeme) TEK istekte hepsi icin AI cagrisi yapmak pratik degil
+    (paralel calissa bile saatler surer) - bu yuzden ISSUE_BULK_GENERATE_CAP
+    ile sinirlanir, asimi kullaniciya acikca bildirilir.
 
     PERFORMANS NOTU (canlı Oracle ile test edilirken gözlemlendi): eskiden bu
     döngü SIRALI çalışıyordu - 300 malzemelik bir grupta her biri ayrı bir
@@ -2739,15 +2917,30 @@ def issue_bulk_generate():
     if texttype not in ALL_TEXTTYPES:
         texttype = "B"
     target_langu = request.form.get("target_langu", "")
-    materials = request.form.getlist("materials")
+    category = request.form.get("category", "")
+    detail = request.form.get("detail", "")
+    q = (request.form.get("q") or "").strip()
     texttype_label = TEXTTYPE_LABELS.get(texttype, texttype)
     langu_label = LANGUAGE_LABELS.get(target_langu, target_langu)
 
     drafts: list[dict] = []
     skipped: list[str] = []
     error = None
+    materials: list[str] = []
 
-    if not settings.allow_live_ai:
+    det_node = _lookup_issue_detail(category, detail)
+    if det_node is None:
+        error = "Bu eksiklik türü bulunamadı (veri değişmiş olabilir)."
+    else:
+        all_materials = det_node["materials"]
+        if q:
+            q_lower = q.lower()
+            all_materials = [m for m in all_materials if q_lower in m["material"].lower()]
+        materials = [m["material"] for m in all_materials[:ISSUE_BULK_GENERATE_CAP]]
+
+    if error:
+        pass
+    elif not settings.allow_live_ai:
         error = "Bu özellik şu an kapalı (ALLOW_LIVE_AI=false) — malzeme verisi AI sağlayıcısına gönderilmiyor."
     elif target_langu not in LANGUAGE_LABELS or target_langu == "T":
         error = "Geçersiz dil."
@@ -2818,6 +3011,55 @@ def issue_bulk_apply():
     return render_template_string(
         BULK_APPLY_RESULT_TEMPLATE, header_subtitle="Toplu yazma sonucu",
         texttype_label=texttype_label, langu_label=langu_label, results=results, errors=errors,
+    )
+
+
+@app.route("/eksiklikler/detay")
+def issue_detail_view():
+    """Tek bir eksiklik detayinin (orn. 'Temel açıklama' + 'İtalyanca
+    açıklaması eksik') TAM malzeme listesini - arama kutusu + sayfalama
+    (50/sayfa) ile - gosterir. Kullanici istegi: eskiden bu liste ana
+    /eksiklikler sayfasina GOMULU ve 300 ile SINIRLI idi (106K+ malzemeli
+    bir detay icin sadece ilk 300'u goruluyordu, sayfa da cok uzuyordu).
+    Artik ana sayfa sadece SAYIYI + bu sayfaya bir link gosterir; malzeme
+    listesinin TAMAMI (build_issue_tree() zaten onbellekte tam tutuyor)
+    sadece BURADA, sayfa sayfa render edilir."""
+    category = request.args.get("category", "")
+    detail = request.args.get("detail", "")
+    q = (request.args.get("q") or "").strip()
+    try:
+        page = max(1, int(request.args.get("page", "1") or "1"))
+    except ValueError:
+        page = 1
+
+    det_node = _lookup_issue_detail(category, detail)
+    found = det_node is not None
+    materials_all: list[dict] = det_node["materials"] if det_node else []
+    total_all = len(materials_all)
+
+    if q:
+        q_lower = q.lower()
+        materials = [m for m in materials_all if q_lower in m["material"].lower()]
+    else:
+        materials = materials_all
+
+    total = len(materials)
+    total_pages = max(1, math.ceil(total / ISSUE_DETAIL_PAGE_SIZE))
+    page = min(page, total_pages)
+    start = (page - 1) * ISSUE_DETAIL_PAGE_SIZE
+    page_materials = materials[start:start + ISSUE_DETAIL_PAGE_SIZE]
+
+    return render_template_string(
+        ISSUE_DETAIL_TEMPLATE,
+        header_subtitle=f"{category} — {detail}" if found else "Eksiklik bulunamadı",
+        category=category, detail=detail, q=q, found=found,
+        total=total, total_all=total_all, page=page, total_pages=total_pages,
+        page_size=ISSUE_DETAIL_PAGE_SIZE, page_materials=page_materials,
+        texttype_code=det_node.get("texttype_code") if det_node else None,
+        langu_code=det_node.get("langu_code") if det_node else None,
+        bulk_translatable=bool(det_node and det_node.get("bulk_translatable")),
+        bulk_cap=ISSUE_BULK_GENERATE_CAP,
+        allow_live_ai=settings.allow_live_ai,
     )
 
 
@@ -3091,24 +3333,93 @@ def search():
     return redirect(url_for("material_detail", material_no=material))
 
 
+def _try_rule_based_nl_filter(query: str) -> dict | None:
+    """'Doğal Dilde Ara' kutusundaki sorgu, ÖNCE burada - hiçbir AI çağrısı
+    YAPMADAN - sabit kalıplarla ayrıştırılmaya çalışılır. generate_filter()
+    (AI) her zaman AYNI 7 sabit anahtara (matgrp/missing_en/missing_tr/
+    min_overall/max_overall/duplicate_risk/created_within_days) sahip bir
+    JSON üretiyor - yani hedef şema zaten SABIT/KUCUK. Kullanicinin ekrandaki
+    3 ornek sorgusu (ve benzer varyasyonlari) gibi TAHMIN EDILEBILIR
+    kaliplarda AI'a hic ihtiyac yok - bu, projenin kendi tasarim ilkesiyle
+    (Bolum 2: kesin/tekrarlanabilir olan KURAL motoruyla, sadece gercekten
+    yorum gerektiren AI ile yapilir) birebir ortusuyor.
+
+    Hicbir kalip eslesmezse (sorgu gercekten serbest metinse) None doner -
+    cagiran taraf bu durumda generate_filter() (AI) ile devam eder, boylece
+    kapsam daralmaz, sadece SIK kullanilan durumlar hizlanir."""
+    q = query.strip().lower()
+    if not q:
+        return None
+
+    filters: dict = {
+        "matgrp": None, "missing_en": False, "missing_tr": False,
+        "min_overall": None, "max_overall": None, "duplicate_risk": None,
+        "created_within_days": None,
+    }
+    matched = False
+
+    m = re.search(r"skoru?\s*(\d{1,3})\s*(?:’|')?[’']?\s*(?:n[iı]n|un|nun)?\s*alt[ıi]nda", q)
+    if m:
+        filters["max_overall"] = int(m.group(1))
+        matched = True
+
+    m = re.search(r"skoru?\s*(\d{1,3})\s*(?:’|')?[’']?\s*(?:n[iı]n|un|nun)?\s*(?:[uü]zerinde|[uü]st[uü]nde|[uü]zeri)", q)
+    if m:
+        filters["min_overall"] = int(m.group(1))
+        matched = True
+
+    m = re.search(r"m[uü]kerrer\s+risk\w*\s+y[uü]ksek", q)
+    if m:
+        filters["duplicate_risk"] = "Yuksek"
+        matched = True
+    elif re.search(r"m[uü]kerrer\s+risk\w*\s+orta", q):
+        filters["duplicate_risk"] = "Orta"
+        matched = True
+
+    m = re.search(r"son\s+(\d{1,4})\s+g[uü]nde", q)
+    if m:
+        filters["created_within_days"] = int(m.group(1))
+        matched = True
+
+    if re.search(r"\b(en|i̇ngilizce|ingilizce)\b.{0,20}a[çc][ıi]klamas[ıi].{0,10}(olmayan|eksik|yok)", q) or \
+       re.search(r"(olmayan|eksik|yok).{0,10}(en|i̇ngilizce|ingilizce).{0,20}a[çc][ıi]klama", q):
+        filters["missing_en"] = True
+        matched = True
+
+    if re.search(r"\b(tr|t[uü]rk[çc]e)\b.{0,20}a[çc][ıi]klamas[ıi].{0,10}(olmayan|eksik|yok)", q):
+        filters["missing_tr"] = True
+        matched = True
+
+    m = re.search(r"\b([a-zçğıöşü]{2,5}\d{2,4})\b\s+malzeme", q)
+    if m:
+        filters["matgrp"] = m.group(1).upper()
+        matched = True
+
+    return filters if matched else None
+
+
 @app.route("/nl-search", methods=["POST"])
 def nl_search():
     query = request.form.get("query", "").strip()
     if not query:
         return redirect(url_for("dashboard"))
 
-    if not settings.allow_live_ai:
-        # Guvenlik: bu route dogrudan cagrilsa bile (UI'de form zaten gizli), sorgu
-        # metni AI'a gonderilmeden reddedilir. generate_filter zaten ayni
-        # kontrolu kendi icinde de yapar (bkz. live_ai.py) - bu, kullaniciya
-        # net bir mesaj gostermek icin erken cikis.
-        return redirect(url_for("dashboard", nl_disabled="1"))
-
-    try:
-        filters = generate_filter(query)
-    except Exception as exc:
-        print(f"[uyari] Dogal dil sorgu cozumleme basarisiz: {exc}")
-        return redirect(url_for("dashboard", nl_error="1", nl_query=query))
+    # Once AI'a HIC gitmeden kural-tabanli ayristirma denenir (bkz.
+    # _try_rule_based_nl_filter docstring'i) - basarili olursa asagidaki
+    # ALLOW_LIVE_AI kontrolu bile atlanir, cunku hicbir sey AI'a gonderilmez.
+    filters = _try_rule_based_nl_filter(query)
+    if filters is None:
+        if not settings.allow_live_ai:
+            # Guvenlik: bu route dogrudan cagrilsa bile (UI'de form zaten gizli), sorgu
+            # metni AI'a gonderilmeden reddedilir. generate_filter zaten ayni
+            # kontrolu kendi icinde de yapar (bkz. live_ai.py) - bu, kullaniciya
+            # net bir mesaj gostermek icin erken cikis.
+            return redirect(url_for("dashboard", nl_disabled="1"))
+        try:
+            filters = generate_filter(query)
+        except Exception as exc:
+            print(f"[uyari] Dogal dil sorgu cozumleme basarisiz: {exc}")
+            return redirect(url_for("dashboard", nl_error="1", nl_query=query))
 
     args = {"nl_query": query}
     if filters.get("matgrp"):

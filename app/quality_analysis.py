@@ -1627,6 +1627,22 @@ def ensure_local_store() -> None:
                 descriptions_by_texttype_json TEXT
             )
         """)
+        # DIKKAT (canli testte gozlemlendi - dashboard "Panele Dön" sonrasi
+        # ~2.4s'ye kadar cikiyordu): SQLite satirlari SUTUN BAZLI degil TEK
+        # PARCA halinde sakladigi icin, tabloda 3 buyuk JSON metin kolonu
+        # (descriptions_json/extras_json/descriptions_by_texttype_json)
+        # oldugu surece "SELECT overall"/"AVG(overall)" gibi TEK bir kucuk
+        # kolonu okumak bile o satirin TAMAMINI (buyuk JSON'lar dahil)
+        # diskten okumayi gerektiriyordu - olculdu: AVG(overall) tek basina
+        # 0.3s+. idx_light_cols, bu 3 buyuk kolon HARIC her seyi iceren bir
+        # "kapsayici indeks" (covering index) - dashboard sorgularinin
+        # cogu artik bu KUCUK indeksten cevaplanabiliyor, ana tabloya (ve
+        # onun buyuk JSON kolonlarina) hic dokunmadan.
+        cursor.execute(
+            "CREATE INDEX IF NOT EXISTS idx_light_cols ON mat_quality_scores "
+            "(overall, matgrp, duplicate_risk, analyzed_at, flagged_issues, "
+            "material, completeness, translation, classification, unit_consistency, created_at)"
+        )
         conn.commit()
     finally:
         conn.close()
