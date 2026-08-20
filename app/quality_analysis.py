@@ -978,10 +978,16 @@ TRANSLATION_PER_LANG_WEIGHT = 20.0  # dil basina (5 dil x 20 = 100)
 
 
 def _first_word(text) -> str | None:
+    """NOT: donus degeri TERM_CATEGORIES.get() ile aranir (bkz. asagidaki
+    kullanim yerleri) - bu yuzden Turkce ozel karakterler de _TR_DEASCII_MAP
+    ile normalize edilir (ayni sebep/duzeltme: check_term_consistency()'deki
+    _find_known_terms() ile PAYLASILAN gercek bir bug - sozlukte "KAYIS",
+    "DISLI", "SILINDIR" gibi ASCII anahtarlar var ama gercek veride "KAYIŞ",
+    "DİŞLİ", "SİLİNDİR" yaziliyor, normalize edilmeden hicbiri eslesmiyordu)."""
     if not text:
         return None
     text = str(text).strip()
-    return text.split()[0].upper() if text else None
+    return text.split()[0].upper().translate(_TR_DEASCII_MAP) if text else None
 
 
 # Mukerrer risk grubu + spec-tablo normalizasyonu icin ortak sabitler
