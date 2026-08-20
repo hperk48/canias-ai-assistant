@@ -1187,15 +1187,26 @@ def score_translation_all_texttypes(descs_by_texttype: dict) -> tuple[float, dic
 
 _TERM_WORD_RE_CACHE: dict[str, "re.Pattern"] = {}
 
+# industrial_terms.py'deki sozluk anahtarlari sade ASCII (orn. "FLANS", "CIVATA")
+# - ama gercek IASMATX metinlerinde Turkce ozel karakterler ("FLANŞ", "İNCE" vb.)
+# GECERLI ve BEKLENEN yazim. Bu ceviri tablosu olmadan "FLANŞ" hicbir zaman
+# "FLANS" anahtarina eslesmiyordu (canli veride yakalandi - bkz. 9501.2.01.0015
+# ornegi: TR metinde HEM "YATAK" HEM "FLANŞ" var ama "FLANŞ" taninmadigi icin
+# TR terimleri sadece {YATAK} olarak okunuyor, EN'deki dogru "FLANGE" karsiligi
+# gormezden gelinip yanlis pozitif uretiliyordu).
+_TR_DEASCII_MAP = str.maketrans({"Ç": "C", "Ğ": "G", "İ": "I", "Ö": "O", "Ş": "S", "Ü": "U"})
+
 
 def _find_known_terms(text: str | None, term_dict: dict[str, str]) -> set[str]:
-    """Verilen metinde term_dict anahtarlarindan (TR_TO_EN veya EN_TO_TR)
-    tam kelime olarak gecenleri bulur. Buyuk/kucuk harf duyarsiz (basit
-    .upper() ile - Turkce nokta/noktasiz I ayrimini tam cozmez, ayni bilinen
-    sinirlama TERM_CATEGORIES icin de gecerli, bkz. industrial_terms.py)."""
+    """Verilen metinde term_dict anahtarlarindan (TR_TO_EN/EN_TO_TR/TR_TO_RU/
+    RU_TO_TR) tam kelime olarak gecenleri bulur. Buyuk/kucuk harf duyarsiz
+    (.upper()) VE Turkce ozel karakterler ASCII'ye indirgenerek (bkz.
+    _TR_DEASCII_MAP) aranir - boylece "FLANŞ" gibi gercek yazimlar da sozlukteki
+    "FLANS" anahtarina eslesir. Rusca (Kiril) metinler bu donusumden etkilenmez
+    (Kiril harfleri _TR_DEASCII_MAP'te yok, oldugu gibi kalir)."""
     if not text:
         return set()
-    upper = text.upper()
+    upper = text.upper().translate(_TR_DEASCII_MAP)
     found = set()
     for term in term_dict:
         pattern = _TERM_WORD_RE_CACHE.get(term)
