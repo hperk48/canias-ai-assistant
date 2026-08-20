@@ -422,12 +422,12 @@ a:hover { text-decoration: underline; }
 
 .filter-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; background: var(--surface-alt); border-radius: 10px; padding: 14px 16px; }
 .filter-row i { color: var(--brand); font-size: 1.2rem; }
-.filter-row select { padding: 10px 14px; border: 1.5px solid var(--border); border-radius: 999px; background: var(--surface); font-size: 0.9rem; min-width: 180px; }
-.filter-row select:focus { border-color: var(--brand); outline: none; }
+.filter-row select, .filter-row input.matgrp-input { padding: 10px 14px; border: 1.5px solid var(--border); border-radius: 999px; background: var(--surface); font-size: 0.9rem; min-width: 180px; }
+.filter-row select:focus, .filter-row input.matgrp-input:focus { border-color: var(--brand); outline: none; }
 .filter-row .filter-label { color: var(--muted); font-size: 0.88rem; }
 .struct-filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
 .struct-filter-grid label { display: flex; flex-direction: column; gap: 6px; font-size: 0.85rem; color: var(--muted); }
-.struct-filter-grid select, .struct-filter-grid input[type="number"] { padding: 9px 12px; border: 1.5px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 0.9rem; color: var(--text); }
+.struct-filter-grid select, .struct-filter-grid input[type="number"], .struct-filter-grid input[type="text"] { padding: 9px 12px; border: 1.5px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 0.9rem; color: var(--text); }
 .struct-filter-grid select:focus, .struct-filter-grid input:focus { border-color: var(--brand); outline: none; }
 .struct-filter-checkbox { flex-direction: row !important; align-items: center; gap: 8px !important; }
 .struct-filter-checkbox input[type="checkbox"] { width: 16px; height: 16px; }
@@ -683,12 +683,10 @@ DASHBOARD_TEMPLATE = ("""
         <h2 class="section-heading"><i class="ti ti-filter"></i> Malzeme Grubuna Göre Listele</h2>
         <form class="filter-row" method="get" action="{{ url_for('dashboard') }}">
           <span class="filter-label">Malzeme grubu</span>
-          <select name="matgrp">
-            <option value="">-- seçin --</option>
-            {% for g in matgrp_options %}
-              <option value="{{ g }}" {{ "selected" if g == matgrp_selected else "" }}>{{ g }}</option>
-            {% endfor %}
-          </select>
+          <input type="text" name="matgrp" list="matgrp-options" class="matgrp-input" placeholder="Kod yazın veya seçin (örn. DRK0101)" value="{{ matgrp_selected or '' }}" autocomplete="off">
+          <datalist id="matgrp-options">
+            {% for g in matgrp_options %}<option value="{{ g }}">{% endfor %}
+          </datalist>
           <button type="submit" class="btn btn-dark">Filtrele</button>
         </form>
       </div>
@@ -779,12 +777,7 @@ DASHBOARD_TEMPLATE = ("""
         <form method="get" action="{{ url_for('dashboard') }}">
           <div class="struct-filter-grid">
             <label>Malzeme grubu
-              <select name="matgrp">
-                <option value="">-- hepsi --</option>
-                {% for g in matgrp_options %}
-                  <option value="{{ g }}" {{ "selected" if g == filters.matgrp else "" }}>{{ g }}</option>
-                {% endfor %}
-              </select>
+              <input type="text" name="matgrp" list="matgrp-options" placeholder="Kod yazın veya seçin" value="{{ filters.matgrp or '' }}" autocomplete="off">
             </label>
             <label>Min. Overall skor
               <input type="number" name="min_overall" min="0" max="100" placeholder="örn. 0" value="{{ filters.min_overall if filters.min_overall is not none else '' }}">
