@@ -52,7 +52,15 @@ def generate_json(prompt: str) -> dict:
 def generate_filter(query: str) -> dict:
     """Kullanicinin dogal dilde yazdigi bir arama sorgusunu (orn. 'EN aciklamasi
     olmayan UR01 malzemeleri goster') sabit anahtarli bir filtre JSON'una cevirir -
-    app/webapp.py'deki dogal dil arama ozelligi (POST /nl-search) icin."""
+    app/webapp.py'deki dogal dil arama ozelligi (POST /nl-search) icin.
+
+    NOT (sertlestirme - bkz. app/nl_query/translator.py'deki ayni desen): bu
+    filtre semasi SADECE EN/TR eksikligini destekler (IT/RU/ES icin kolon yok),
+    ve sadece matgrp/skor/mukerrer-risk/tarih alanlarini bilir. Kullanici bu
+    semanin DISINDA bir sey isterse (orn. "İtalyanca açıklaması eksik olanlar"),
+    AI'in bunu sessizce yok sayip BOS/YANLIS bir filtreyle devam etmesi yerine
+    acikca "unsupported" donmesi istenir - cagiran taraf (webapp.py nl_search())
+    bunu yakalayip nedenini kullaniciya gosterir."""
     prompt = (
         "Kullanicinin dogal dilde yazdigi bir malzeme kalite sorgusunu, asagidaki "
         "SABIT anahtarlara sahip bir JSON filtresine cevir. Sadece gecerli JSON "
@@ -66,6 +74,13 @@ def generate_filter(query: str) -> dict:
         '- "duplicate_risk": sadece "Orta" veya "Yuksek" istenirse bu degerlerden biri, aksi halde null\n'
         '- "created_within_days": kullanici "son N gunde acilan/olusturulan" gibi bir '
         "zaman araligi belirtiyorsa N (tam sayi, bugunden geriye kac gun), aksi halde null\n\n"
+        "Cevaplanamayan sorgu icin (yukaridaki anahtarlarin HICBIRIYLE tam "
+        "karsilanamiyorsa - orn. Italyanca/Rusca/Ispanyolca eksikligi, texttype-"
+        "bazli (Satinalma/Satis/MRP metni) eksiklik, veya listelenmeyen baska bir "
+        "alan istenirse) TAHMIN ETME/EN YAKINI SECME - bunun yerine SADECE su "
+        "JSON'u dondur:\n"
+        '{"unsupported": true, "reason": "<neden bu sorgunun mevcut filtrelerle '
+        'karsilanamadigini 1 cumleyle Turkce acikla>"}\n\n'
         "Ornekler:\n"
         'Sorgu: "EN açıklaması olmayan UR01 malzemeleri göster"\n'
         'JSON: {"matgrp": "UR01", "missing_en": true, "missing_tr": false, "min_overall": null, "max_overall": null, "duplicate_risk": null, "created_within_days": null}\n\n'
@@ -75,6 +90,8 @@ def generate_filter(query: str) -> dict:
         'JSON: {"matgrp": null, "missing_en": false, "missing_tr": false, "min_overall": null, "max_overall": null, "duplicate_risk": "Yuksek", "created_within_days": null}\n\n'
         'Sorgu: "son 30 günde açılan malzemeler"\n'
         'JSON: {"matgrp": null, "missing_en": false, "missing_tr": false, "min_overall": null, "max_overall": null, "duplicate_risk": null, "created_within_days": 30}\n\n'
+        'Sorgu: "İtalyanca açıklaması olmayan malzemeler"\n'
+        'JSON: {"unsupported": true, "reason": "Sadece İngilizce/Türkçe açıklama eksikliği filtrelenebiliyor, İtalyanca desteklenmiyor."}\n\n'
         f'Şimdi bu sorguyu çevir:\nSorgu: "{query}"\nJSON:'
     )
     return generate_json(prompt)

@@ -802,7 +802,9 @@ DASHBOARD_TEMPLATE = ("""
           <p class="hint">🔒 Doğal dilde arama şu an kapalı (ALLOW_LIVE_AI=false) — arama sorgusu AI sağlayıcısına gönderilmiyor.</p>
         {% endif %}
         {% if nl_error %}
-          <div class="notice" style="margin-top:14px;">⚠ Sorgu anlaşılamadı, lütfen farklı ifade edin. ("{{ nl_query }}")</div>
+          <div class="notice" style="margin-top:14px;">
+            ⚠ {% if nl_error_reason %}Bu sorgu çalıştırılamadı: {{ nl_error_reason }}{% else %}Sorgu anlaşılamadı, lütfen farklı ifade edin.{% endif %} ("{{ nl_query }}")
+          </div>
         {% endif %}
         {% if nl_disabled %}
           <div class="notice" style="margin-top:14px;">🔒 Doğal dilde arama şu an kapalı (ALLOW_LIVE_AI=false).</div>
@@ -2288,6 +2290,7 @@ def _build_dashboard_context(args) -> dict:
     filters = parse_filters(args)
     nl_query = args.get("nl_query")
     nl_error = args.get("nl_error") == "1"
+    nl_error_reason = args.get("nl_error_reason") or None
     nl_disabled = args.get("nl_disabled") == "1"
     try:
         filter_page = max(1, int(args.get("fpage", "1") or "1"))
@@ -2362,6 +2365,7 @@ def _build_dashboard_context(args) -> dict:
         "filter_args_with_page": {**filters_to_url_args(filters), **({"nl_query": nl_query} if nl_query else {})},
         "nl_query": nl_query,
         "nl_error": nl_error,
+        "nl_error_reason": nl_error_reason,
         "nl_disabled": nl_disabled,
         "allow_live_ai": settings.allow_live_ai,
         "portfolio_insights": load_portfolio_insights(),
@@ -3515,6 +3519,13 @@ def nl_search():
         except Exception as exc:
             print(f"[uyari] Dogal dil sorgu cozumleme basarisiz: {exc}")
             return redirect(url_for("dashboard", nl_error="1", nl_query=query))
+        if filters.get("unsupported"):
+            # AI, bu sorgunun sabit filtre semasiyla (matgrp/skor/mukerrer-risk/
+            # tarih/EN-TR eksikligi) ifade edilemedigini kendisi bildiriyor - bkz.
+            # generate_filter() prompt'undaki KURALLAR. Sessizce bos/yanlis bir
+            # filtreye DONUSTURMEK yerine nedenini acikca kullaniciya goster.
+            reason = filters.get("reason") or "Bu sorgu mevcut filtrelerle ifade edilemiyor."
+            return redirect(url_for("dashboard", nl_error="1", nl_query=query, nl_error_reason=str(reason)))
 
     args = {"nl_query": query}
     if filters.get("matgrp"):
