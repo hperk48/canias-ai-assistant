@@ -2473,7 +2473,13 @@ _DYNAMIC_ISSUE_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"^\d+ tedarikçi tanımlı ama hiçbiri minimum stok taahhüdü vermemiş"), "Tedarikçi minimum stok taahhüdü yok"),
     (re.compile(r"^Teknik spesifikasyon sayfası %"), "Teknik spesifikasyon eksik"),
     (re.compile(r"^Malzeme grubu için beklenen teknik tablo "), "MATGRP ile teknik tablo uyumsuz"),
-    (re.compile(r"^TR/EN terim tutarsızlığı: "), "TR/EN terim tutarsızlığı (olası çeviri hatası)"),
+] + [
+    (
+        re.compile(rf"^{re.escape(tt_label)} - TR/{lang_code} terim tutarsızlığı: "),
+        f"{tt_label} - TR/{lang_code} terim tutarsızlığı (olası çeviri hatası)",
+    )
+    for tt_label in TEXTTYPE_LABELS.values()
+    for lang_code in ("EN", "RU")
 ]
 
 

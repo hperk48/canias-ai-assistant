@@ -47,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.db import fetch_all, get_columns, resolve_table
-from app.generators.industrial_terms import EN_TO_TR, TERM_CATEGORIES, TR_TO_EN
+from app.generators.industrial_terms import EN_TO_TR, RU_TO_TR, TERM_CATEGORIES, TR_TO_EN, TR_TO_RU
 
 # --------------------------------------------------------------------------
 # KAPSAM SABITLERI (IT/Canias uzmaniyla teyit edildi - bkz. proje sohbet
@@ -1207,37 +1207,46 @@ def _find_known_terms(text: str | None, term_dict: dict[str, str]) -> set[str]:
     return found
 
 
-def check_tr_en_term_consistency(tr_text: str | None, en_text: str | None) -> str | None:
+# (dil_kodu, dil_etiketi, TR->dil sozlugu, dil->TR sozlugu) - check_term_consistency()
+# bu ucuzun her biri icin ayni kontrolu calistirir (bkz. o fonksiyonun docstring'i).
+_TERM_LANG_DICTS: list[tuple[str, str, dict[str, str], dict[str, str]]] = [
+    ("EN", "İngilizce", TR_TO_EN, EN_TO_TR),
+    ("RU", "Rusça", TR_TO_RU, RU_TO_TR),
+]
+
+
+def check_term_consistency(tr_text: str | None, other_text: str | None, other_lang: str) -> str | None:
     """AI'nin (bkz. proje notlari - Ollama modelleriyle canli test edildi,
     hem kucuk hem daha buyuk bir model TR 'CIVATA' / EN 'NUT' gibi bariz bir
     terim ters-eslesmesini KACIRDI) yakalayamadigi bir hata sinifini kural
     tabanli, deterministik olarak yakalar: industrial_terms.py'deki bilinen
-    TR<->EN terim ciftlerinden TR metinde gecen bir terimin DOGRU EN
-    karsiligi EN metinde YOKKEN, EN metinde BASKA bir terimin (farkli bir
-    TR kelimesine ait) karsiligi varsa, bu somut bir ters-eslesme sinyalidir
+    TR<->EN/RU terim ciftlerinden TR metinde gecen bir terimin DOGRU karsiligi
+    diger dildeki metinde YOKKEN, o metinde BASKA bir terimin (farkli bir TR
+    kelimesine ait) karsiligi varsa, bu somut bir ters-eslesme sinyalidir
     (orn. TR='CIVATA', EN='NUT' -> NUT'un TR karsiligi SOMUN, ama TR metninde
-    SOMUN degil CIVATA yaziyor).
+    SOMUN degil CIVATA yaziyor). other_lang: "EN" veya "RU".
 
     ONEMLI SINIRLAMA (TERM_CATEGORIES ile ayni sinirlama): sozluk kucuk ve
     sadece bilinen 30 terim ciftini kapsiyor - kapsam disi terimler icin
     hicbir sey donmez (yanlis negatif olabilir), ama pozitif bir eslesme
     bulundugunda gercek bir sinyaldir (yanlis pozitif riski dusuk, cunku
-    hem TR hem EN metinde ayni sozlukten FARKLI, birbirini KARSILAMAYAN
+    hem TR hem diger dilde ayni sozlukten FARKLI, birbirini KARSILAMAYAN
     terimler gecmesi rastlantiyla olmasi zor)."""
-    tr_terms = _find_known_terms(tr_text, TR_TO_EN)
-    en_terms = _find_known_terms(en_text, EN_TO_TR)
-    if not tr_terms or not en_terms:
+    _, lang_label, tr_to_other, other_to_tr = next(d for d in _TERM_LANG_DICTS if d[0] == other_lang)
+    tr_terms = _find_known_terms(tr_text, tr_to_other)
+    other_terms = _find_known_terms(other_text, other_to_tr)
+    if not tr_terms or not other_terms:
         return None
-    expected_en = {TR_TO_EN[t] for t in tr_terms}
-    if expected_en & en_terms:
+    expected_other = {tr_to_other[t] for t in tr_terms}
+    if expected_other & other_terms:
         return None
-    for en_term in sorted(en_terms):
-        mismatched_tr = EN_TO_TR[en_term]
+    for other_term in sorted(other_terms):
+        mismatched_tr = other_to_tr[other_term]
         if mismatched_tr not in tr_terms:
             tr_display = ", ".join(sorted(tr_terms))
             return (
-                f"TR/EN terim tutarsızlığı: TR açıklamada '{tr_display}' geçiyor, "
-                f"EN açıklamada '{en_term}' var (TR karşılığı '{mismatched_tr}' olmalıydı) — "
+                f"TR/{other_lang} terim tutarsızlığı: TR açıklamada '{tr_display}' geçiyor, "
+                f"{lang_label} açıklamada '{other_term}' var (TR karşılığı '{mismatched_tr}' olmalıydı) — "
                 "olası çeviri hatası"
             )
     return None
@@ -1475,15 +1484,29 @@ def compute_scores(
             issues.append("Birim tutarsızlığı: SKUNIT/BASEUNIT uyuşmuyor")
             issue_type_counter["Birim tutarsızlığı"] += 1
 
-        tr_entry = descs.get("T")
-        en_entry = descs.get("E")
-        term_mismatch = check_tr_en_term_consistency(
-            tr_entry.get("stext") if tr_entry else None,
-            en_entry.get("stext") if en_entry else None,
-        )
-        if term_mismatch:
-            issues.append(term_mismatch)
-            issue_type_counter["TR/EN terim tutarsızlığı (olası çeviri hatası)"] += 1
+        # TR/EN ve TR/RU terim tutarsizligi - Temel aciklama (B) TEK BASINA
+        # degil, malzemede fiilen var olan HER metin turu (B/P/S/M) icin AYRI
+        # kontrol edilir (kullanici istegi - kapsam genisletildi, bkz. commit
+        # mesaji): Satinalma/Satis/MRP aciklamalari da kendi T/E/RU ceviri
+        # hatalarini tasiyabilir, sadece Temel aciklamaya bakmak bunlari kacirir.
+        for tt, tt_descs in descs_by_texttype.items():
+            tt_label = TEXTTYPE_LABELS.get(tt, tt)
+            tr_entry = tt_descs.get("T")
+            tr_stext = tr_entry.get("stext") if tr_entry else None
+            for lang_code, _lang_label, _tr_to_other, _other_to_tr in _TERM_LANG_DICTS:
+                # DIKKAT: mesaj metninde kullanilan "EN" kodu ile descs_by_texttype
+                # sozlugunun GERCEK anahtari (LANGUAGES = ["T","E","I","S","RU"] -
+                # Ingilizce tek harfle "E") FARKLI - bu ayrimi atlayip dogrudan
+                # lang_code ("EN") ile tt_descs.get() yapmak Ingilizce metni hep
+                # None/bulunamadi olarak okuturdu (Rusca'da "RU"=="RU" oldugu icin
+                # tesadufen calisiyordu, ilk canli testte bu yuzden yakalandi).
+                descs_key = "E" if lang_code == "EN" else lang_code
+                other_entry = tt_descs.get(descs_key)
+                other_stext = other_entry.get("stext") if other_entry else None
+                term_mismatch = check_term_consistency(tr_stext, other_stext, lang_code)
+                if term_mismatch:
+                    issues.append(f"{tt_label} - {term_mismatch}")
+                    issue_type_counter[f"{tt_label} - TR/{lang_code} terim tutarsızlığı (olası çeviri hatası)"] += 1
 
         # Ek sinyaller (HAKMATALTER/IASMATPICTURE/vb.) - sadece ilgili tablo
         # basariyla okunabildiyse (None degilse) degerlendirilir, bkz.
@@ -1897,7 +1920,13 @@ _SUMMARY_DYNAMIC_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"^\d+ tedarikçi tanımlı ama hiçbiri minimum stok taahhüdü vermemiş"), "Tedarikçi minimum stok taahhüdü yok"),
     (re.compile(r"^Teknik spesifikasyon sayfası %"), "Teknik spesifikasyon eksik"),
     (re.compile(r"^Malzeme grubu için beklenen teknik tablo "), "MATGRP ile teknik tablo uyumsuz"),
-    (re.compile(r"^TR/EN terim tutarsızlığı: "), "TR/EN terim tutarsızlığı (olası çeviri hatası)"),
+] + [
+    (
+        re.compile(rf"^{re.escape(tt_label)} - TR/{lang_code} terim tutarsızlığı: "),
+        f"{tt_label} - TR/{lang_code} terim tutarsızlığı (olası çeviri hatası)",
+    )
+    for tt_label in TEXTTYPE_LABELS.values()
+    for lang_code, *_ in _TERM_LANG_DICTS
 ]
 
 
