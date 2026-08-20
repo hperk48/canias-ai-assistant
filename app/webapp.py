@@ -431,6 +431,11 @@ a:hover { text-decoration: underline; }
 .struct-filter-grid select:focus, .struct-filter-grid input:focus { border-color: var(--brand); outline: none; }
 .struct-filter-checkbox { flex-direction: row !important; align-items: center; gap: 8px !important; }
 .struct-filter-checkbox input[type="checkbox"] { width: 16px; height: 16px; }
+.confirm-overlay { display: none; position: fixed; inset: 0; background: rgba(15, 23, 42, 0.45); z-index: 1000; align-items: center; justify-content: center; padding: 20px; }
+.confirm-overlay.open { display: flex; }
+.confirm-box { background: var(--surface); border-radius: 14px; padding: 24px; max-width: 420px; width: 100%; box-shadow: 0 20px 50px rgba(0,0,0,0.25); }
+.confirm-box p { margin: 0 0 20px; color: var(--text); font-size: 0.95rem; line-height: 1.5; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
 
 .table-scroll { overflow-x: auto; }
 table.data-table { width: 100%; border-collapse: collapse; margin-top: 16px; }
@@ -525,6 +530,39 @@ HEADER_BLOCK = """
         <i class="ti ti-list-tree"></i> Eksiklikler
       </a>
     </div>
+
+    <div class="confirm-overlay" id="confirm-overlay">
+      <div class="confirm-box">
+        <p id="confirm-message"></p>
+        <div class="confirm-actions">
+          <button type="button" class="btn btn-outline" id="confirm-cancel">Vazgeç</button>
+          <button type="button" class="btn btn-accent" id="confirm-ok">Onayla</button>
+        </div>
+      </div>
+    </div>
+    <script>
+      (function () {
+        var pendingForm = null;
+        var overlay = document.getElementById('confirm-overlay');
+        var messageEl = document.getElementById('confirm-message');
+        function close() { overlay.classList.remove('open'); pendingForm = null; }
+        document.getElementById('confirm-cancel').addEventListener('click', close);
+        overlay.addEventListener('click', function (e) { if (e.target === overlay) close(); });
+        document.getElementById('confirm-ok').addEventListener('click', function () {
+          var form = pendingForm;
+          overlay.classList.remove('open');
+          pendingForm = null;
+          if (form) form.submit();
+        });
+        window.appConfirm = function (event, message) {
+          event.preventDefault();
+          pendingForm = event.target.closest('form');
+          messageEl.textContent = message;
+          overlay.classList.add('open');
+          return false;
+        };
+      })();
+    </script>
 """
 
 DASHBOARD_TEMPLATE = ("""
@@ -1054,7 +1092,7 @@ MATERIAL_TEMPLATE = ("""
                       {% if not allow_write_back %}
                         <p class="hint" style="margin-top:6px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslak sadece önizleme.</p>
                       {% else %}
-                        <button type="submit" class="btn btn-accent" style="margin-top:6px; font-size:0.78rem; padding:6px 10px;" onclick="return confirm('{{ d.label }} açıklaması Oracle\'a (IASMATX) yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Oracle'a Yaz</button>
+                        <button type="submit" class="btn btn-accent" style="margin-top:6px; font-size:0.78rem; padding:6px 10px;" onclick="return appConfirm(event, '{{ d.label }} açıklaması Oracle\'a (IASMATX) yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Oracle'a Yaz</button>
                       {% endif %}
                     </form>
                   {% else %}
@@ -1101,7 +1139,7 @@ MATERIAL_TEMPLATE = ("""
                                 {% if not allow_write_back %}
                                   <p class="hint" style="margin-top:6px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslak sadece önizleme.</p>
                                 {% else %}
-                                  <button type="submit" class="btn btn-accent" style="margin-top:6px; font-size:0.78rem; padding:6px 10px;" onclick="return confirm('{{ TEXTTYPE_LABELS.get(tt, tt) }} - {{ d.label }} açıklaması Oracle\'a (IASMATX) yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Oracle'a Yaz</button>
+                                  <button type="submit" class="btn btn-accent" style="margin-top:6px; font-size:0.78rem; padding:6px 10px;" onclick="return appConfirm(event, '{{ TEXTTYPE_LABELS.get(tt, tt) }} - {{ d.label }} açıklaması Oracle\'a (IASMATX) yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Oracle'a Yaz</button>
                                 {% endif %}
                               </form>
                             {% else %}
@@ -1178,7 +1216,7 @@ MATERIAL_TEMPLATE = ("""
                     <span class="field-add-label"><i class="ti ti-truck"></i> Tedarikçi ekle:</span>
                     <input type="text" name="vendor" placeholder="Tedarikçi kodu" required maxlength="20">
                     <input type="text" name="priority" placeholder="Öncelik (ops.)" maxlength="10">
-                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu tedarikçi kaydı Oracle\'a (IASMATVENDORS) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                    <button type="submit" class="btn btn-outline" onclick="return appConfirm(event, 'Bu tedarikçi kaydı Oracle\'a (IASMATVENDORS) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
                   </form>
                 {% endif %}
                 {% if extras.has_mrp_params is sameas false %}
@@ -1188,7 +1226,7 @@ MATERIAL_TEMPLATE = ("""
                     <input type="text" name="meanlead" placeholder="Lead time" required maxlength="10">
                     <input type="text" name="norlot" placeholder="Normal lot" required maxlength="10">
                     <input type="text" name="minlot" placeholder="Min lot" required maxlength="10">
-                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu MRP parametreleri Oracle\'a (IASMATMRPSTO) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                    <button type="submit" class="btn btn-outline" onclick="return appConfirm(event, 'Bu MRP parametreleri Oracle\'a (IASMATMRPSTO) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
                   </form>
                 {% endif %}
                 {% if extras.has_barcode is sameas false %}
@@ -1196,7 +1234,7 @@ MATERIAL_TEMPLATE = ("""
                     <span class="field-add-label"><i class="ti ti-barcode"></i> Barkod ekle:</span>
                     <input type="text" name="barcode" placeholder="Barkod" required maxlength="30">
                     <input type="text" name="bunit" placeholder="Birim (örn. AD)" required maxlength="10">
-                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu barkod Oracle\'a (IASMATCODES) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                    <button type="submit" class="btn btn-outline" onclick="return appConfirm(event, 'Bu barkod Oracle\'a (IASMATCODES) yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
                   </form>
                 {% endif %}
                 {% if extras.has_price is sameas false %}
@@ -1207,7 +1245,7 @@ MATERIAL_TEMPLATE = ("""
                       <option value="var">Değişken</option>
                     </select>
                     <input type="text" name="value" placeholder="Fiyat değeri" required maxlength="20">
-                    <button type="submit" class="btn btn-outline" onclick="return confirm('Bu fiyat değeri Oracle\'a yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
+                    <button type="submit" class="btn btn-outline" onclick="return appConfirm(event, 'Bu fiyat değeri Oracle\'a yazılacak. Emin misiniz?');"><i class="ti ti-plus"></i> Ekle</button>
                   </form>
                 {% endif %}
               {% endif %}
@@ -1240,7 +1278,7 @@ MATERIAL_TEMPLATE = ("""
                       <input type="text" name="altmatcause" placeholder="Sebep kodu (ops.)" maxlength="10">
                       <input type="hidden" name="alt_material" value="{{ cand }}">
                       <input type="hidden" name="lang" value="{{ ai_lang }}">
-                      <button type="submit" class="btn btn-outline" onclick="return confirm('{{ cand }}, bu malzemenin resmi alternatifi olarak HAKMATALTER\'e kaydedilecek. Emin misiniz?');"><i class="ti ti-check"></i> Kaydet</button>
+                      <button type="submit" class="btn btn-outline" onclick="return appConfirm(event, '{{ cand }}, bu malzemenin resmi alternatifi olarak HAKMATALTER\'e kaydedilecek. Emin misiniz?');"><i class="ti ti-check"></i> Kaydet</button>
                     </form>
                   {% endfor %}
                 {% endif %}
@@ -2858,7 +2896,7 @@ BULK_TRANSLATE_TEMPLATE = ("""
             {% endfor %}
           </div>
           {% if allow_write_back %}
-            <button type="submit" class="btn btn-accent" style="margin-top:16px;" onclick="return confirm('{{ drafts|length }} malzeme için {{ langu_label }} açıklaması Oracle\\'a yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Hepsini Yaz ({{ drafts|length }} malzeme)</button>
+            <button type="submit" class="btn btn-accent" style="margin-top:16px;" onclick="return appConfirm(event, '{{ drafts|length }} malzeme için {{ langu_label }} açıklaması Oracle\\'a yazılacak. Emin misiniz?');"><i class="ti ti-database-check"></i> Onayla ve Hepsini Yaz ({{ drafts|length }} malzeme)</button>
           {% endif %}
         </form>
       {% else %}
