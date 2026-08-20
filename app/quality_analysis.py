@@ -47,7 +47,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.db import fetch_all, get_columns, resolve_table
-from app.generators.industrial_terms import TERM_CATEGORIES
+from app.generators.industrial_terms import EN_TO_TR, TERM_CATEGORIES, TR_TO_EN
 
 # --------------------------------------------------------------------------
 # KAPSAM SABITLERI (IT/Canias uzmaniyla teyit edildi - bkz. proje sohbet
@@ -1185,6 +1185,64 @@ def score_translation_all_texttypes(descs_by_texttype: dict) -> tuple[float, dic
     return total / len(present), per_texttype_presence
 
 
+_TERM_WORD_RE_CACHE: dict[str, "re.Pattern"] = {}
+
+
+def _find_known_terms(text: str | None, term_dict: dict[str, str]) -> set[str]:
+    """Verilen metinde term_dict anahtarlarindan (TR_TO_EN veya EN_TO_TR)
+    tam kelime olarak gecenleri bulur. Buyuk/kucuk harf duyarsiz (basit
+    .upper() ile - Turkce nokta/noktasiz I ayrimini tam cozmez, ayni bilinen
+    sinirlama TERM_CATEGORIES icin de gecerli, bkz. industrial_terms.py)."""
+    if not text:
+        return set()
+    upper = text.upper()
+    found = set()
+    for term in term_dict:
+        pattern = _TERM_WORD_RE_CACHE.get(term)
+        if pattern is None:
+            pattern = re.compile(rf"\b{re.escape(term)}\b")
+            _TERM_WORD_RE_CACHE[term] = pattern
+        if pattern.search(upper):
+            found.add(term)
+    return found
+
+
+def check_tr_en_term_consistency(tr_text: str | None, en_text: str | None) -> str | None:
+    """AI'nin (bkz. proje notlari - Ollama modelleriyle canli test edildi,
+    hem kucuk hem daha buyuk bir model TR 'CIVATA' / EN 'NUT' gibi bariz bir
+    terim ters-eslesmesini KACIRDI) yakalayamadigi bir hata sinifini kural
+    tabanli, deterministik olarak yakalar: industrial_terms.py'deki bilinen
+    TR<->EN terim ciftlerinden TR metinde gecen bir terimin DOGRU EN
+    karsiligi EN metinde YOKKEN, EN metinde BASKA bir terimin (farkli bir
+    TR kelimesine ait) karsiligi varsa, bu somut bir ters-eslesme sinyalidir
+    (orn. TR='CIVATA', EN='NUT' -> NUT'un TR karsiligi SOMUN, ama TR metninde
+    SOMUN degil CIVATA yaziyor).
+
+    ONEMLI SINIRLAMA (TERM_CATEGORIES ile ayni sinirlama): sozluk kucuk ve
+    sadece bilinen 30 terim ciftini kapsiyor - kapsam disi terimler icin
+    hicbir sey donmez (yanlis negatif olabilir), ama pozitif bir eslesme
+    bulundugunda gercek bir sinyaldir (yanlis pozitif riski dusuk, cunku
+    hem TR hem EN metinde ayni sozlukten FARKLI, birbirini KARSILAMAYAN
+    terimler gecmesi rastlantiyla olmasi zor)."""
+    tr_terms = _find_known_terms(tr_text, TR_TO_EN)
+    en_terms = _find_known_terms(en_text, EN_TO_TR)
+    if not tr_terms or not en_terms:
+        return None
+    expected_en = {TR_TO_EN[t] for t in tr_terms}
+    if expected_en & en_terms:
+        return None
+    for en_term in sorted(en_terms):
+        mismatched_tr = EN_TO_TR[en_term]
+        if mismatched_tr not in tr_terms:
+            tr_display = ", ".join(sorted(tr_terms))
+            return (
+                f"TR/EN terim tutarsızlığı: TR açıklamada '{tr_display}' geçiyor, "
+                f"EN açıklamada '{en_term}' var (TR karşılığı '{mismatched_tr}' olmalıydı) — "
+                "olası çeviri hatası"
+            )
+    return None
+
+
 def duplicate_risk_label(match_count: int) -> str:
     if match_count >= 4:
         return "Yuksek"
@@ -1416,6 +1474,16 @@ def compute_scores(
         elif unit_mismatch:
             issues.append("Birim tutarsızlığı: SKUNIT/BASEUNIT uyuşmuyor")
             issue_type_counter["Birim tutarsızlığı"] += 1
+
+        tr_entry = descs.get("T")
+        en_entry = descs.get("E")
+        term_mismatch = check_tr_en_term_consistency(
+            tr_entry.get("stext") if tr_entry else None,
+            en_entry.get("stext") if en_entry else None,
+        )
+        if term_mismatch:
+            issues.append(term_mismatch)
+            issue_type_counter["TR/EN terim tutarsızlığı (olası çeviri hatası)"] += 1
 
         # Ek sinyaller (HAKMATALTER/IASMATPICTURE/vb.) - sadece ilgili tablo
         # basariyla okunabildiyse (None degilse) degerlendirilir, bkz.
@@ -1829,6 +1897,7 @@ _SUMMARY_DYNAMIC_PATTERNS: list[tuple[re.Pattern, str]] = [
     (re.compile(r"^\d+ tedarikçi tanımlı ama hiçbiri minimum stok taahhüdü vermemiş"), "Tedarikçi minimum stok taahhüdü yok"),
     (re.compile(r"^Teknik spesifikasyon sayfası %"), "Teknik spesifikasyon eksik"),
     (re.compile(r"^Malzeme grubu için beklenen teknik tablo "), "MATGRP ile teknik tablo uyumsuz"),
+    (re.compile(r"^TR/EN terim tutarsızlığı: "), "TR/EN terim tutarsızlığı (olası çeviri hatası)"),
 ]
 
 
