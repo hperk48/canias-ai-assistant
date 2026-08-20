@@ -425,6 +425,12 @@ a:hover { text-decoration: underline; }
 .filter-row select { padding: 10px 14px; border: 1.5px solid var(--border); border-radius: 999px; background: var(--surface); font-size: 0.9rem; min-width: 180px; }
 .filter-row select:focus { border-color: var(--brand); outline: none; }
 .filter-row .filter-label { color: var(--muted); font-size: 0.88rem; }
+.struct-filter-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 14px; }
+.struct-filter-grid label { display: flex; flex-direction: column; gap: 6px; font-size: 0.85rem; color: var(--muted); }
+.struct-filter-grid select, .struct-filter-grid input[type="number"] { padding: 9px 12px; border: 1.5px solid var(--border); border-radius: 8px; background: var(--surface); font-size: 0.9rem; color: var(--text); }
+.struct-filter-grid select:focus, .struct-filter-grid input:focus { border-color: var(--brand); outline: none; }
+.struct-filter-checkbox { flex-direction: row !important; align-items: center; gap: 8px !important; }
+.struct-filter-checkbox input[type="checkbox"] { width: 16px; height: 16px; }
 
 .table-scroll { overflow-x: auto; }
 table.data-table { width: 100%; border-collapse: collapse; margin-top: 16px; }
@@ -765,6 +771,49 @@ DASHBOARD_TEMPLATE = ("""
         {% if nl_disabled %}
           <div class="notice" style="margin-top:14px;">🔒 Doğal dilde arama şu an kapalı (ALLOW_LIVE_AI=false).</div>
         {% endif %}
+      </div>
+
+      <div class="card">
+        <h2 class="section-heading"><i class="ti ti-filter"></i> Filtrele</h2>
+        <p class="section-sub">Doğal dil olmadan, doğrudan seçerek filtrele — aşağıdaki alanlar birlikte (VE) uygulanır.</p>
+        <form method="get" action="{{ url_for('dashboard') }}">
+          <div class="struct-filter-grid">
+            <label>Malzeme grubu
+              <select name="matgrp">
+                <option value="">-- hepsi --</option>
+                {% for g in matgrp_options %}
+                  <option value="{{ g }}" {{ "selected" if g == filters.matgrp else "" }}>{{ g }}</option>
+                {% endfor %}
+              </select>
+            </label>
+            <label>Min. Overall skor
+              <input type="number" name="min_overall" min="0" max="100" placeholder="örn. 0" value="{{ filters.min_overall if filters.min_overall is not none else '' }}">
+            </label>
+            <label>Max. Overall skor
+              <input type="number" name="max_overall" min="0" max="100" placeholder="örn. 60" value="{{ filters.max_overall if filters.max_overall is not none else '' }}">
+            </label>
+            <label>Mükerrer risk
+              <select name="duplicate_risk">
+                <option value="">-- hepsi --</option>
+                <option value="Orta" {{ "selected" if filters.duplicate_risk == "Orta" else "" }}>Orta</option>
+                <option value="Yuksek" {{ "selected" if filters.duplicate_risk == "Yuksek" else "" }}>Yüksek</option>
+              </select>
+            </label>
+            <label>Son kaç gün içinde açılan
+              <input type="number" name="created_within_days" min="1" placeholder="örn. 30" value="{{ filters.created_within_days if filters.created_within_days is not none else '' }}">
+            </label>
+            <label class="struct-filter-checkbox">
+              <input type="checkbox" name="missing_en" value="1" {{ "checked" if filters.missing_en else "" }}> İngilizce açıklaması eksik
+            </label>
+            <label class="struct-filter-checkbox">
+              <input type="checkbox" name="missing_tr" value="1" {{ "checked" if filters.missing_tr else "" }}> Türkçe açıklaması eksik
+            </label>
+          </div>
+          <div style="margin-top:14px; display:flex; gap:10px;">
+            <button type="submit" class="btn btn-dark"><i class="ti ti-filter"></i> Filtrele</button>
+            {% if has_filters %}<a class="btn btn-outline" href="{{ url_for('dashboard') }}">Temizle</a>{% endif %}
+          </div>
+        </form>
       </div>
 
       {% if has_filters %}
@@ -2271,6 +2320,7 @@ def _build_dashboard_context(args) -> dict:
         "best": best,
         "matgrp_options": matgrp_options,
         "matgrp_selected": filters["matgrp"],
+        "filters": filters,
         "has_filters": has_active_filters(filters),
         "filtered": filtered,
         "filter_limit": FILTER_RESULT_LIMIT,
