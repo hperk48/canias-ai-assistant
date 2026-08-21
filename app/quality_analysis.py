@@ -47,7 +47,17 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from app.db import fetch_all, get_columns, resolve_table
-from app.generators.industrial_terms import EN_TO_TR, RU_TO_TR, TERM_CATEGORIES, TR_TO_EN, TR_TO_RU
+from app.generators.industrial_terms import (
+    EN_TO_TR,
+    ES_TO_TR,
+    IT_TO_TR,
+    RU_TO_TR,
+    TERM_CATEGORIES,
+    TR_TO_EN,
+    TR_TO_ES,
+    TR_TO_IT,
+    TR_TO_RU,
+)
 
 # --------------------------------------------------------------------------
 # KAPSAM SABITLERI (IT/Canias uzmaniyla teyit edildi - bkz. proje sohbet
@@ -1229,6 +1239,8 @@ def _find_known_terms(text: str | None, term_dict: dict[str, str]) -> set[str]:
 _TERM_LANG_DICTS: list[tuple[str, str, dict[str, str], dict[str, str]]] = [
     ("EN", "İngilizce", TR_TO_EN, EN_TO_TR),
     ("RU", "Rusça", TR_TO_RU, RU_TO_TR),
+    ("ES", "İspanyolca", TR_TO_ES, ES_TO_TR),
+    ("IT", "İtalyanca", TR_TO_IT, IT_TO_TR),
 ]
 
 
@@ -1285,22 +1297,33 @@ _CODE_CANDIDATE_STOPWORDS: set[str] = {
 
 
 def _find_possible_code_terms(text: str | None) -> list[str]:
-    """TR referans metninde, muhtemelen bir urun kodu/teknik standart adi olan
-    (bilinen bir sozcuk degil, sayi+harf karisik VEYA _CODE_CANDIDATE_STOPWORDS'te
-    olmayan kisa harf dizisi) token'lari bulur."""
+    """TR referans metninde, muhtemelen bir olcu/model kodu olan (rakam+harf
+    karisik) token'lari bulur.
+
+    ONEMLI TASARIM KARARI (canli testte yakalanan yanlis pozitif sorunu
+    sonrasi DARALTILDI): ilk surumde "sozlukte olmayan HERHANGI bir Turkce
+    sozcuk" de aday sayiliyordu - bu, DOGRU cevrilmis sıradan kelimeleri
+    (orn. "SONSUZ", "MOTORLU", "REDÜKTÖR" - hepsi gecerli Turkce sozcukler,
+    sozlugumuzde sadece 30 endustriyel terim var) SUREKLI "kayip kod" diye
+    isaretleyip pratikte kullanilamaz hale getiriyordu (hemen her taslakta
+    uyari cikiyordu, kullanici bunu gormezden gelmeye baslardi). Rakam+harf
+    karisik token'lar (orn. "20X0.50", "M8X30", "H05VV-F") ise sıradan bir
+    kelime OLAMAZ - yanlis pozitif riski neredeyse sifir, bu yuzden kontrol
+    SADECE bu ture daraltildi. Saf harfli kod adlari (orn. "LIYCY") artik bu
+    fonksiyonla YAKALANMIYOR - onlarin guvencesi build_single_translation_
+    draft_prompt()/build_translation_suggestion_prompt()'daki acik talimat
+    (bkz. quality_prompts.py)."""
     if not text:
         return []
     tokens = re.findall(r"[A-ZÇĞİÖŞÜ0-9][A-ZÇĞİÖŞÜ0-9./-]{1,}", text.upper())
     candidates = []
     for tok in tokens:
-        if len(tok) < 3 or tok in _CODE_CANDIDATE_STOPWORDS:
+        if len(tok) < 2 or tok in _CODE_CANDIDATE_STOPWORDS:
             continue
         has_digit = any(c.isdigit() for c in tok)
         has_alpha = any(c.isalpha() for c in tok)
         if has_digit and has_alpha:
             candidates.append(tok)  # olcu/model kodu (orn. "20X0.50", "M8X30")
-        elif not has_digit and tok.isalpha() and tok not in TR_TO_EN and tok not in TR_TO_RU:
-            candidates.append(tok)  # bilinmeyen sozcuk - olasi standart kodu (orn. "LIYCY")
     return candidates
 
 
@@ -1311,10 +1334,10 @@ def check_draft_preserves_codes(tr_text: str | None, draft_text: str | None) -> 
     testte yakalandi: "LIYCY" -> "LYCRA") icin SON bir guvenlik agi - prompt
     talimati (bkz. quality_prompts.py) yeterli olmazsa burada yakalanir.
 
-    SERT ENGELLEME DEGIL, UYARIDIR: heuristik kesin degil (bazi gercek
-    Turkce sozcukler de "bilinmeyen" sayilip yanlis pozitif verebilir - orn.
-    "BRENDAJLI" gibi dogru cevrilmis bir sozcuk de listeye girebilir), bu
-    yuzden kullaniciya "bunlari kontrol et" diye gosterilir, onay engellenmez.
+    SERT ENGELLEME DEGIL, UYARIDIR: sadece rakam+harf karisik (olcu/model
+    kodu benzeri) token'lara bakildigi icin yanlis pozitif riski dusuktur,
+    ama %100 degildir - bu yuzden kullaniciya "bunlari kontrol et" diye
+    gosterilir, onay engellenmez.
 
     Doner: taslakta (harfe/buyuk-kucuk duyarsiz) BULUNAMAYAN kod adaylari."""
     candidates = _find_possible_code_terms(tr_text)
@@ -1556,23 +1579,26 @@ def compute_scores(
             issues.append("Birim tutarsızlığı: SKUNIT/BASEUNIT uyuşmuyor")
             issue_type_counter["Birim tutarsızlığı"] += 1
 
-        # TR/EN ve TR/RU terim tutarsizligi - Temel aciklama (B) TEK BASINA
-        # degil, malzemede fiilen var olan HER metin turu (B/P/S/M) icin AYRI
-        # kontrol edilir (kullanici istegi - kapsam genisletildi, bkz. commit
-        # mesaji): Satinalma/Satis/MRP aciklamalari da kendi T/E/RU ceviri
-        # hatalarini tasiyabilir, sadece Temel aciklamaya bakmak bunlari kacirir.
+        # TR/EN, TR/RU, TR/ES, TR/IT terim tutarsizligi - Temel aciklama (B)
+        # TEK BASINA degil, malzemede fiilen var olan HER metin turu (B/P/S/M)
+        # icin AYRI kontrol edilir (kullanici istegi - kapsam genisletildi,
+        # bkz. commit mesaji): Satinalma/Satis/MRP aciklamalari da kendi
+        # ceviri hatalarini tasiyabilir, sadece Temel aciklamaya bakmak
+        # bunlari kacirir.
         for tt, tt_descs in descs_by_texttype.items():
             tt_label = TEXTTYPE_LABELS.get(tt, tt)
             tr_entry = tt_descs.get("T")
             tr_stext = tr_entry.get("stext") if tr_entry else None
             for lang_code, _lang_label, _tr_to_other, _other_to_tr in _TERM_LANG_DICTS:
-                # DIKKAT: mesaj metninde kullanilan "EN" kodu ile descs_by_texttype
-                # sozlugunun GERCEK anahtari (LANGUAGES = ["T","E","I","S","RU"] -
-                # Ingilizce tek harfle "E") FARKLI - bu ayrimi atlayip dogrudan
-                # lang_code ("EN") ile tt_descs.get() yapmak Ingilizce metni hep
-                # None/bulunamadi olarak okuturdu (Rusca'da "RU"=="RU" oldugu icin
-                # tesadufen calisiyordu, ilk canli testte bu yuzden yakalandi).
-                descs_key = "E" if lang_code == "EN" else lang_code
+                # DIKKAT: mesaj metninde kullanilan dil kodu (EN/IT/ES) ile
+                # descs_by_texttype sozlugunun GERCEK anahtari (LANGUAGES =
+                # ["T","E","I","S","RU"] - Ingilizce "E", Italyanca "I",
+                # Ispanyolca "S") FARKLI - bu ayrimi atlayip dogrudan lang_code
+                # ile tt_descs.get() yapmak o dili hep None/bulunamadi olarak
+                # okuturdu (Rusca'da "RU"=="RU" oldugu icin tesadufen calisiyordu,
+                # ilk canli testte Ingilizce'nin bu yuzden hic yakalanmadigi
+                # gorulup duzeltildi).
+                descs_key = {"EN": "E", "IT": "I", "ES": "S"}.get(lang_code, lang_code)
                 other_entry = tt_descs.get(descs_key)
                 other_stext = other_entry.get("stext") if other_entry else None
                 term_mismatch = check_term_consistency(tr_stext, other_stext, lang_code)

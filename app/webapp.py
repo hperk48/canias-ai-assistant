@@ -2493,7 +2493,7 @@ _DYNAMIC_ISSUE_PATTERNS: list[tuple[re.Pattern, str]] = [
         f"{tt_label} - TR/{lang_code} terim tutarsızlığı (olası çeviri hatası)",
     )
     for tt_label in TEXTTYPE_LABELS.values()
-    for lang_code in ("EN", "RU")
+    for lang_code in ("EN", "RU", "ES", "IT")
 ]
 
 

@@ -23,6 +23,7 @@ from pathlib import Path
 
 from app.config import settings
 from app.db import execute_write, fetch_all, resolve_table
+from app.quality_analysis import FIXED_COMPANY, FIXED_PLANT
 
 AUDIT_LOG_PATH = Path(__file__).resolve().parent / "reports" / "field_writeback_audit.jsonl"
 
@@ -60,7 +61,18 @@ def add_record(table_name: str, values: dict, fallback_default_tables: list[str]
         )
 
     table = resolve_table(table_name)
-    sample = fetch_all(f"SELECT * FROM {table} WHERE ROWNUM = 1", {})
+    # DIKKAT (canli testte yakalanan gercek bug): ROWNUM=1 ile "HERHANGI" bir
+    # satirdan CLIENT/COMPANY/PLANT kopyalamak, o tablonun ILK satiri kalite
+    # analizinin sabit kapsamiyla (FIXED_COMPANY='01') EslesMEZSE yeni yazilan
+    # kayit sessizce analiz kapsaminin DISINDA kalir - orn. IASMATCODES'ta
+    # TUM mevcut satirlar COMPANY='06' tasiyordu (FIXED_COMPANY='01' degil),
+    # bu yuzden eklenen barkod Oracle'a basariyla yazilsa da "Barkod atanmamış"
+    # tespiti yanlislikla devam ediyordu. Once FIXED_COMPANY='01' TASIYAN bir
+    # ornek satir aranir; yoksa (mock/test ortaminda oldugu gibi) ROWNUM=1'e
+    # geri donulur.
+    sample = fetch_all(f"SELECT * FROM {table} WHERE COMPANY = :company AND ROWNUM = 1", {"company": FIXED_COMPANY})
+    if not sample:
+        sample = fetch_all(f"SELECT * FROM {table} WHERE ROWNUM = 1", {})
     row = dict(sample[0]) if sample else {}
 
     if not row and fallback_default_tables:
@@ -68,10 +80,23 @@ def add_record(table_name: str, values: dict, fallback_default_tables: list[str]
         target_cols = {c["COLUMN_NAME"].upper() for c in get_columns(table_name)}
         for fallback_table in fallback_default_tables:
             fb_table = resolve_table(fallback_table)
-            fb_sample = fetch_all(f"SELECT * FROM {fb_table} WHERE ROWNUM = 1", {})
+            fb_sample = fetch_all(
+                f"SELECT * FROM {fb_table} WHERE COMPANY = :company AND ROWNUM = 1", {"company": FIXED_COMPANY}
+            )
+            if not fb_sample:
+                fb_sample = fetch_all(f"SELECT * FROM {fb_table} WHERE ROWNUM = 1", {})
             if fb_sample:
                 row = {k: v for k, v in dict(fb_sample[0]).items() if k.upper() in target_cols}
                 break
+
+    # SON GUVENCE: sample'da COMPANY yoksa/farkli bir sirket koduysa bile,
+    # yeni satir HER ZAMAN dogru kapsamda (FIXED_COMPANY/FIXED_PLANT) yazilsin
+    # - kullanicinin values'ta ACIKCA farkli bir deger vermesi hala mumkun
+    # (asagidaki row.update(values) bunun ustune yazar).
+    if "COMPANY" in row:
+        row["COMPANY"] = FIXED_COMPANY
+    if "PLANT" in row:
+        row["PLANT"] = FIXED_PLANT
 
     row.update(values)
 
@@ -136,7 +161,9 @@ def add_mrp_params(material: str, warehouse: str, meanlead: str, norlot: str, mi
 # Fiyat kolon adlari onceden hic okunmadigi icin (bkz. modul docstring'i -
 # proje boyunca fiyat DEGERLERI hicbir yerde okunmadi/gosterilmedi) burada
 # kesin bilinmiyor; yazma aninda aday isimlerden ilk uyani kullanilir.
-_PRICE_COLUMN_CANDIDATES = ["STDPRICE", "VARPRICE", "PRICE", "STD_PRICE", "VAR_PRICE", "UNITPRICE"]
+_PRICE_COLUMN_CANDIDATES = [
+    "STANDARDPRICE", "STDPRICE", "VARPRICE", "PRICE", "STD_PRICE", "VAR_PRICE", "UNITPRICE",
+]
 
 
 def add_price(material: str, price_type: str, value: str) -> dict:
