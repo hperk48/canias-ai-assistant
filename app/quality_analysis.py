@@ -1269,6 +1269,61 @@ def check_term_consistency(tr_text: str | None, other_text: str | None, other_la
     return None
 
 
+# AI ceviri taslaklarinin (bkz. quality_prompts.build_single_translation_draft_prompt)
+# kelime olarak CEVIRMEMESI istenen, ama gene de bazen ceviriye calisip yanlis bir
+# sonuc uretebilecegi (bkz. canli testte yakalanan "LIYCY" -> "LYCRA" hatasi) urun
+# kodu/standart adaylarini tespit etmek icin - bu YAYGIN TURKCE kelimeleri (kod
+# SANILMASIN diye) elemek icin kucuk bir stopword listesi. Tam/dilbilimsel bir Turkce
+# cozumleyici DEGILDIR - amac kesin dogruluk degil, onay oncesi kullaniciya "bunu
+# kontrol et" diye UYARMAK (bkz. check_draft_preserves_codes docstring'i).
+_CODE_CANDIDATE_STOPWORDS: set[str] = {
+    "VE", "İLE", "ÇOK", "İÇİN", "OLAN", "GİBİ", "DAHA", "AZ", "BİR", "İKİ", "ÜÇ",
+    "İNCE", "KALIN", "UZUN", "KISA", "KÜÇÜK", "BÜYÜK", "YENİ", "ESKİ",
+    "DAMARLI", "TELLİ", "KABLO", "BRENDAJLI", "KAPLAMALI", "MONTAJI", "MONTAJ",
+    "PASLANMAZ", "ÇELİK", "SETİ", "TAKIMI", "GRUBU", "TİPİ", "MODELİ",
+}
+
+
+def _find_possible_code_terms(text: str | None) -> list[str]:
+    """TR referans metninde, muhtemelen bir urun kodu/teknik standart adi olan
+    (bilinen bir sozcuk degil, sayi+harf karisik VEYA _CODE_CANDIDATE_STOPWORDS'te
+    olmayan kisa harf dizisi) token'lari bulur."""
+    if not text:
+        return []
+    tokens = re.findall(r"[A-ZÇĞİÖŞÜ0-9][A-ZÇĞİÖŞÜ0-9./-]{1,}", text.upper())
+    candidates = []
+    for tok in tokens:
+        if len(tok) < 3 or tok in _CODE_CANDIDATE_STOPWORDS:
+            continue
+        has_digit = any(c.isdigit() for c in tok)
+        has_alpha = any(c.isalpha() for c in tok)
+        if has_digit and has_alpha:
+            candidates.append(tok)  # olcu/model kodu (orn. "20X0.50", "M8X30")
+        elif not has_digit and tok.isalpha() and tok not in TR_TO_EN and tok not in TR_TO_RU:
+            candidates.append(tok)  # bilinmeyen sozcuk - olasi standart kodu (orn. "LIYCY")
+    return candidates
+
+
+def check_draft_preserves_codes(tr_text: str | None, draft_text: str | None) -> list[str]:
+    """Bir ceviri taslaginin, TR referans metnindeki olasi urun kodu/teknik
+    standart adaylarini (bkz. _find_possible_code_terms) KORUYUP KORUMADIGINI
+    kontrol eder. AI'in bunlari kelime sanip yanlis cevirmesi riski (canli
+    testte yakalandi: "LIYCY" -> "LYCRA") icin SON bir guvenlik agi - prompt
+    talimati (bkz. quality_prompts.py) yeterli olmazsa burada yakalanir.
+
+    SERT ENGELLEME DEGIL, UYARIDIR: heuristik kesin degil (bazi gercek
+    Turkce sozcukler de "bilinmeyen" sayilip yanlis pozitif verebilir - orn.
+    "BRENDAJLI" gibi dogru cevrilmis bir sozcuk de listeye girebilir), bu
+    yuzden kullaniciya "bunlari kontrol et" diye gosterilir, onay engellenmez.
+
+    Doner: taslakta (harfe/buyuk-kucuk duyarsiz) BULUNAMAYAN kod adaylari."""
+    candidates = _find_possible_code_terms(tr_text)
+    if not candidates or not draft_text:
+        return []
+    draft_upper = draft_text.upper()
+    return [c for c in candidates if c not in draft_upper]
+
+
 def duplicate_risk_label(match_count: int) -> str:
     if match_count >= 4:
         return "Yuksek"

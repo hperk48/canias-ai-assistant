@@ -79,6 +79,7 @@ from app.quality_analysis import (
     DUPLICATE_RISK_SCORE,
     OVERALL_WEIGHTS,
     TEXTTYPE_LABELS,
+    check_draft_preserves_codes,
     score_completeness,
     score_completeness_all_texttypes,
     score_translation,
@@ -1093,6 +1094,9 @@ MATERIAL_TEMPLATE = ("""
                       <input type="hidden" name="texttype" value="B">
                       <input type="hidden" name="lang" value="{{ ai_lang }}">
                       <textarea name="stext" maxlength="40" rows="2" style="width:100%; font-size:0.85rem; padding:6px; border-radius:6px; border:1px solid var(--border);">{{ single_translation_draft }}</textarea>
+                      {% if single_translation_code_warnings %}
+                        <p class="hint" style="margin-top:6px; color:#a15c00;">⚠ Şu terim(ler) taslakta bulunamadı, kontrol edin (kod/standart adı olabilir): {{ single_translation_code_warnings|join(', ') }}</p>
+                      {% endif %}
                       {% if not allow_write_back %}
                         <p class="hint" style="margin-top:6px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslak sadece önizleme.</p>
                       {% else %}
@@ -1140,6 +1144,9 @@ MATERIAL_TEMPLATE = ("""
                                 <input type="hidden" name="texttype" value="{{ tt }}">
                                 <input type="hidden" name="lang" value="{{ ai_lang }}">
                                 <textarea name="stext" maxlength="40" rows="2" style="width:100%; font-size:0.85rem; padding:6px; border-radius:6px; border:1px solid var(--border);">{{ single_translation_draft }}</textarea>
+                                {% if single_translation_code_warnings %}
+                                  <p class="hint" style="margin-top:6px; color:#a15c00;">⚠ Şu terim(ler) taslakta bulunamadı, kontrol edin (kod/standart adı olabilir): {{ single_translation_code_warnings|join(', ') }}</p>
+                                {% endif %}
                                 {% if not allow_write_back %}
                                   <p class="hint" style="margin-top:6px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslak sadece önizleme.</p>
                                 {% else %}
@@ -2885,6 +2892,9 @@ BULK_TRANSLATE_TEMPLATE = ("""
         AI her malzeme için Türkçe (referans) açıklamadan bir taslak üretti. Aşağıda gözden geçirip
         gerekirse düzenleyin, sonra TEK seferde onaylayıp Oracle'a (IASMATX) yazın — insan onayı olmadan hiçbir şey yazılmaz.
       </p>
+      <div class="info-box small-top">
+        ℹ️ AI çıktıları hata içerebilir — özellikle ürün kodu/teknik standart adı (örn. "LIYCY") gibi ifadeleri yanlış çevirebilir. Onaylamadan önce her taslağı kontrol edin; olası kayıp terimler aşağıda ⚠ ile işaretlenir.
+      </div>
 
       {% if not allow_write_back %}
         <p class="hint" style="margin-bottom:12px;">🔒 Oracle'a yazma şu an kapalı (ALLOW_WRITE_BACK=false) — taslaklar sadece önizleme.</p>
@@ -2905,6 +2915,9 @@ BULK_TRANSLATE_TEMPLATE = ("""
                 <div class="label">{{ d.material }}</div>
                 <p class="section-sub" style="margin:0 0 6px;">Referans (T): {{ d.reference_text }}</p>
                 <textarea name="stext__{{ d.material }}" maxlength="40" rows="2" style="width:100%; font-size:0.85rem; padding:6px; border-radius:6px; border:1px solid var(--border);">{{ d.draft }}</textarea>
+                {% if d.code_warnings %}
+                  <p class="hint" style="margin-top:4px; color:#a15c00;">⚠ Kayıp olabilir: {{ d.code_warnings|join(', ') }}</p>
+                {% endif %}
               </div>
             {% endfor %}
           </div>
@@ -2976,13 +2989,17 @@ def _generate_one_bulk_draft(
             material_no, reference_text, langu_label
         )
         draft = _clean_single_translation_draft(generate_explanation(prompt))
-        return material_no, {"material": material_no, "reference_text": reference_text, "draft": draft}
+        code_warnings = check_draft_preserves_codes(reference_text, draft)
+        return material_no, {
+            "material": material_no, "reference_text": reference_text, "draft": draft,
+            "code_warnings": code_warnings,
+        }
     except Exception as exc:
         print(f"[uyari] Toplu taslak başarısız (material={material_no}, langu={target_langu}): {exc}")
         return material_no, None
 
 
-ISSUE_BULK_GENERATE_CAP = 500
+ISSUE_BULK_GENERATE_CAP = 50
 
 
 @app.route("/eksiklikler/bulk-generate", methods=["POST"])
@@ -3050,7 +3067,7 @@ def issue_bulk_generate():
         error = "Geçersiz dil."
     else:
         draft_by_material: dict[str, dict] = {}
-        with ThreadPoolExecutor(max_workers=8) as executor:
+        with ThreadPoolExecutor(max_workers=4) as executor:
             futures = {
                 executor.submit(_generate_one_bulk_draft, m, texttype, target_langu, langu_label): m
                 for m in materials
@@ -3591,7 +3608,7 @@ _MATERIAL_AI_DEFAULTS = {
     # single_translation_* = AI'in ONERDIGI (henuz yazilmamis) taslak.
     # translation_write_* = kullanicinin ONAYLADIKTAN SONRA Oracle'a yazma sonucu.
     "single_translation_draft": None, "single_translation_lang": None, "single_translation_error": None,
-    "single_translation_texttype": None,
+    "single_translation_texttype": None, "single_translation_code_warnings": [],
     "translation_write_result": None, "translation_write_error": None,
     # Tedarikci/MRP/barkod/fiyat "Ekle" akisi (bkz. app/field_writeback.py) -
     # AI KARISMAZ, kullanicinin dogrudan girdigi deger yazilir.
@@ -3819,6 +3836,7 @@ def material_generate_single_translation(material_no):
     single_translation_lang = None
     single_translation_texttype = None
     single_translation_error = None
+    single_translation_code_warnings: list[str] = []
 
     if result is not None:
         if not settings.allow_live_ai:
@@ -3845,6 +3863,9 @@ def material_generate_single_translation(material_no):
                     single_translation_draft = _clean_single_translation_draft(generate_explanation(prompt))
                     single_translation_lang = target_langu
                     single_translation_texttype = texttype
+                    single_translation_code_warnings = check_draft_preserves_codes(
+                        reference_text, single_translation_draft
+                    )
                 except Exception as exc:
                     print(f"[uyari] Tekil ceviri taslagi basarisiz (material={material_no}, langu={target_langu}): {exc}")
                     single_translation_error = "AI şu an yoğun görünüyor, birkaç saniye sonra tekrar deneyin."
@@ -3855,6 +3876,7 @@ def material_generate_single_translation(material_no):
         single_translation_lang=single_translation_lang,
         single_translation_texttype=single_translation_texttype,
         single_translation_error=single_translation_error,
+        single_translation_code_warnings=single_translation_code_warnings,
         ai_lang=ai_lang,
     )
 
